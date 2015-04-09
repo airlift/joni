@@ -40,6 +40,7 @@ public enum TokenType {
       QUOTE_OPEN,
       CHAR_PROPERTY,    /* \p{...}, \P{...} */
       LINEBREAK,
+      EXTENDED_GRAPHEME_CLUSTER,
       /* in cc */
       CC_CLOSE,
       CC_RANGE,
