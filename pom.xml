@@ -135,30 +135,10 @@
         <artifactId>maven-javadoc-plugin</artifactId>
         <version>2.9</version>
         <configuration>
-          <skip>true</skip>
-        </configuration>
-      </plugin>
-      <plugin>
-        <artifactId>maven-shade-plugin</artifactId>
-        <version>2.3</version>
-        <configuration>
-          <createSourcesJar>true</createSourcesJar>
-          <shadeSourcesContent>true</shadeSourcesContent>
-          <dependencyReducedPomLocation>${project.build.directory}/pom.xml</dependencyReducedPomLocation>
-          <relocations>
-            <relocation>
-              <pattern>org.joni</pattern>
-              <shadedPattern>io.airlift.joni</shadedPattern>
-            </relocation>
-            <relocation>
-              <pattern>org.jcodings</pattern>
-              <shadedPattern>io.airlift.jcodings</shadedPattern>
-            </relocation>
-            <relocation>
-              <pattern>org.objectweb.asm</pattern>
-              <shadedPattern>io.airlift.joni.\$internal.asm</shadedPattern>
-            </relocation>
-          </relocations>
+          <show>private</show>
+          <nohelp>true</nohelp>
+          <additionalparam>-Xdoclint:none</additionalparam>
+          <quiet>true</quiet>
         </configuration>
         <executions>
           <execution>
