@@ -19,68 +19,36 @@
  */
 package org.joni;
 
-import java.util.Arrays;
-
-public final class Region {
+public abstract class Region {
     static final int REGION_NOTPOS = -1;
 
-    private final int numRegs;
-    private final int[] begEnd;
-    private CaptureTreeNode historyRoot;
+    protected CaptureTreeNode historyRoot;
 
-    @SuppressWarnings("deprecation")
     public static Region newRegion(int num) {
-        return new Region(num);
+        if (num == 1) return new SingleRegion(num);
+        return new MultiRegion(num);
     }
 
-    @SuppressWarnings("deprecation")
     public static Region newRegion(int begin, int end) {
-        return new Region(begin, end);
+        return new SingleRegion(begin, end);
     }
 
-    @Deprecated
-    public Region(int num) {
-        this.numRegs = num;
-        this.begEnd = new int[num * 2];
-    }
+    public abstract Region clone();
 
-    @Deprecated
-    public Region(int begin, int end) {
-        this.numRegs = 1;
-        this.begEnd = new int[]{begin, end};
-    }
+    public abstract int getNumRegs();
 
-    public Region clone() {
-        Region region = new Region(numRegs);
-        System.arraycopy(begEnd, 0, region.begEnd, 0, begEnd.length);
-        if (historyRoot != null) region.historyRoot = historyRoot.cloneTree();
-        return region;
-    }
+    public abstract int getBeg(int index);
 
-    public int getNumRegs() {
-        return numRegs;
-    }
+    public abstract int setBeg(int index, int value);
 
-    public int getBeg(int index) {
-        return begEnd[index * 2];
-    }
+    public abstract int getEnd(int index);
 
-    public int setBeg(int index, int value) {
-        return begEnd[index * 2] = value;
-    }
-
-    public int getEnd(int index) {
-        return begEnd[index * 2 + 1];
-    }
-
-    public int setEnd(int index, int value) {
-        return begEnd[index * 2 + 1] = value;
-    }
+    public abstract int setEnd(int index, int value);
 
     public String toString() {
         StringBuilder sb = new StringBuilder();
         sb.append("Region: \n");
-        for (int i=0; i<numRegs; i++) sb.append(" " + i + ": (" + begEnd[i*2] + "-" + begEnd[i*2+1] + ")");
+        for (int i=0; i<getNumRegs(); i++) sb.append(" " + i + ": (" + getBeg(i) + "-" + getEnd(i) + ")");
         return sb.toString();
     }
 
@@ -92,7 +60,5 @@ public final class Region {
         return this.historyRoot = ctn;
     }
 
-    void clear() {
-        Arrays.fill(begEnd, REGION_NOTPOS);
-    }
+    abstract void clear();
 }
