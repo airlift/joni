@@ -21,6 +21,11 @@
     <version>7</version>
   </parent>
 
+  <issueManagement>
+    <system>GitHub</system>
+    <url>https://github.com/jruby/joni/issues</url>
+  </issueManagement>
+
   <scm>
     <connection>scm:git:https://github.com/airlift/joni.git</connection>
     <developerConnection>scm:git:git@github.com:airlift/joni.git</developerConnection>
