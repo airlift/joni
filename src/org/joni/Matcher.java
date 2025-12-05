@@ -24,12 +24,17 @@ import static org.joni.Option.isFindLongest;
 
 import org.jcodings.Encoding;
 import org.jcodings.IntHolder;
-import org.joni.constants.AnchorType;
+import org.jcodings.constants.CharacterType;
+import org.jcodings.specific.ASCIIEncoding;
+import org.joni.constants.internal.AnchorType;
+import org.joni.exception.TimeoutException;
 
 public abstract class Matcher extends IntHolder {
+    static final InterruptedException INTERRUPTED_EXCEPTION = new InterruptedException();
+    static final InterruptedException TIMEOUT_EXCEPTION = new TimeoutException();
     public static final int FAILED = -1;
     public static final int INTERRUPTED = -2;
-    
+
     protected final Regex regex;
     protected final Encoding enc;
 
@@ -42,37 +47,47 @@ public abstract class Matcher extends IntHolder {
     protected final Region msaRegion;
     protected int msaBestLen;
     protected int msaBestS;
+    protected int msaGpos;
 
     protected int msaBegin;
     protected int msaEnd;
 
-    public Matcher(Regex regex, byte[]bytes) {
-        this(regex, bytes, 0, bytes.length);
+    protected long timeout;  // nanoseconds
+
+    // nanoseconds since entering searchCommon (underlying machines will check during interrupt checks
+    // which will cheapen how often we look but also it should be granular enough to not matter).
+    protected long startTime;
+
+    Matcher(Regex regex, Region region, byte[]bytes, int p, int end) {
+        this(regex, region, bytes, p, end, -1);
     }
 
-    public Matcher(Regex regex, byte[]bytes, int p, int end) {
+    // FIXME: For next major version this should be the main constructor and MatcherFactory should
+    // have the abstract method be for this.
+    Matcher(Regex regex, Region region, byte[]bytes, int p, int end, long timeout) {
         this.regex = regex;
         this.enc = regex.enc;
-
         this.bytes = bytes;
         this.str = p;
         this.end = end;
-
-        this.msaRegion = regex.numMem == 0 ? null : new Region(regex.numMem + 1);
+        this.msaRegion = region;
+        this.timeout = timeout;
     }
 
     // main matching method
-    protected abstract int matchAt(int range, int sstart, int sprev) throws InterruptedException;
+    protected abstract int matchAt(int range, int sstart, int sprev, boolean interrupt) throws InterruptedException;
 
     protected abstract void stateCheckBuffInit(int strLength, int offset, int stateNum);
     protected abstract void stateCheckBuffClear();
+
+    public abstract void interrupt();
 
     public final Region getRegion() {
         return msaRegion;
     }
 
     public final Region getEagerRegion() {
-        return msaRegion != null ? msaRegion : new Region(msaBegin, msaEnd);
+        return msaRegion != null ? msaRegion : Region.newRegion(msaBegin, msaEnd);
     }
 
     public final int getBegin() {
@@ -83,24 +98,29 @@ public abstract class Matcher extends IntHolder {
         return msaEnd;
     }
 
-    protected final void msaInit(int option, int start) {
+    protected final void msaInit(int option, int start, int gpos) {
         msaOptions = option;
         msaStart = start;
+        msaGpos = gpos;
         if (Config.USE_FIND_LONGEST_SEARCH_ALL_OF_RANGE) msaBestLen = -1;
     }
-    
+
     public final int match(int at, int range, int option) {
         try {
-            return matchInterruptible(at, range, option);
+            return matchCommon(at, range, option, false);
         } catch (InterruptedException ex) {
             return INTERRUPTED;
         }
     }
-    
-    public final int matchInterruptible(int at, int range, int option) throws InterruptedException {
-        msaInit(option, at);
 
-        if (Config.USE_COMBINATION_EXPLOSION_CHECK) {
+    public final int matchInterruptible(int at, int range, int option) throws InterruptedException {
+        return matchCommon(at, range, option, true);
+    }
+
+    private final int matchCommon(int at, int range, int option, boolean interrupt) throws InterruptedException {
+        msaInit(option, at, at);
+
+        if (Config.USE_CEC) {
             int offset = at = str;
             stateCheckBuffInit(end - str, offset, regex.numCombExpCheck); // move it to construction?
         } // USE_COMBINATION_EXPLOSION_CHECK
@@ -108,24 +128,18 @@ public abstract class Matcher extends IntHolder {
         int prev = enc.prevCharHead(bytes, str, at, end);
 
         if (Config.USE_MATCH_RANGE_MUST_BE_INSIDE_OF_SPECIFIED_RANGE) {
-            return matchAt(end /*range*/, at, prev);
+            return matchAt(end /*range*/, at, prev, interrupt);
         } else {
-            return matchAt(range /*range*/, at, prev);
+            return matchAt(range /*range*/, at, prev, interrupt);
         }
     }
 
     int low, high; // these are the return values
-    private boolean forwardSearchRange(byte[]bytes, int str, int end, int s, int range, IntHolder lowPrev) {
+    private final boolean forwardSearchRange(byte[]bytes, int str, int end, int s, int range, IntHolder lowPrev) {
         int pprev = -1;
         int p = s;
 
-        if (Config.DEBUG_SEARCH) {
-            Config.log.println("forward_search_range: "+
-                                "str: " + str +
-                                ", end: " + end +
-                                ", s: " + s +
-                                ", range: " + range);
-        }
+        if (Config.DEBUG_SEARCH) debugForwardSearchRange(str, end, s, range);
 
         if (regex.dMin > 0) {
             if (enc.isSingleByte()) {
@@ -137,7 +151,8 @@ public abstract class Matcher extends IntHolder {
         }
 
         retry:while (true) {
-            p = regex.searchAlgorithm.search(regex, bytes, p, end, range);
+            if (Config.DEBUG_SEARCH) debugSearch(regex.forward.getName(), p, end, range);
+            p = regex.forward.search(this, bytes, p, end, range);
 
             if (p != -1 && p < range) {
                 if (p - regex.dMin < s) {
@@ -210,29 +225,20 @@ public abstract class Matcher extends IntHolder {
                 }
                 /* no needs to adjust *high, *high is used as range check only */
                 high = p - regex.dMin;
-
-                if (Config.DEBUG_SEARCH) {
-                    Config.log.println("forward_search_range success: "+
-                                        "low: " + (low - str) +
-                                        ", high: " + (high - str) +
-                                        ", dmin: " + regex.dMin +
-                                        ", dmax: " + regex.dMax);
-                }
-
+                if (Config.DEBUG_SEARCH) debugForwardSearchRangeSuccess(str, low, high);
                 return true;    /* success */
             }
-
             return false;   /* fail */
         } //while
     }
 
     // low, high
-    private boolean backwardSearchRange(byte[]bytes, int str, int end, int s, int range, int adjrange) {
+    private final boolean backwardSearchRange(byte[]bytes, int str, int end, int s, int range, int adjrange) {
         range += regex.dMin;
         int p = s;
 
         retry:while (true) {
-            p = regex.searchAlgorithm.searchBackward(regex, bytes, range, adjrange, end, p, s, range);
+            p = regex.backward.search(this, bytes, range, adjrange, end, p, s, range);
 
             if (p != -1) {
                 if (regex.subAnchor != 0) {
@@ -273,12 +279,7 @@ public abstract class Matcher extends IntHolder {
                     high = enc.rightAdjustCharHead(bytes, adjrange, high, end);
                 }
 
-                if (Config.DEBUG_SEARCH) {
-                    Config.log.println("backward_search_range: "+
-                                        "low: " + (low - str) +
-                                        ", high: " + (high - str));
-                }
-
+                if (Config.DEBUG_SEARCH) debugBackwardSearchRange(str, low, high);
                 return true;
             }
 
@@ -288,51 +289,62 @@ public abstract class Matcher extends IntHolder {
     }
 
     // MATCH_AND_RETURN_CHECK
-    private boolean matchCheck(int upperRange, int s, int prev) throws InterruptedException {
+    private boolean matchCheck(int upperRange, int s, int prev, boolean interrupt) throws InterruptedException {
         if (Config.USE_MATCH_RANGE_MUST_BE_INSIDE_OF_SPECIFIED_RANGE) {
             if (Config.USE_FIND_LONGEST_SEARCH_ALL_OF_RANGE) {
                 //range = upperRange;
-                if (matchAt(upperRange, s, prev) != -1) {
+                if (matchAt(upperRange, s, prev, interrupt) != -1) {
                     if (!isFindLongest(regex.options)) return true;
                 }
             } else {
                 //range = upperRange;
-                if (matchAt(upperRange, s, prev) != -1) return true;
+                if (matchAt(upperRange, s, prev, interrupt) != -1) return true;
             }
         } else {
             if (Config.USE_FIND_LONGEST_SEARCH_ALL_OF_RANGE) {
-                if (matchAt(end, s, prev) != -1) {
+                if (matchAt(end, s, prev, interrupt) != -1) {
                     //range = upperRange;
                     if (!isFindLongest(regex.options)) return true;
                 }
             } else {
                 //range = upperRange;
-                if (matchAt(end, s, prev) != -1) return true;
+                if (matchAt(end, s, prev, interrupt) != -1) return true;
             }
         }
         return false;
     }
-    
+
     public final int search(int start, int range, int option) {
         try {
-            return searchInterruptible(start, range, option);
+            return searchCommon(start, start, range, option, false);
+        } catch (InterruptedException ex) {
+            return INTERRUPTED;
+        }
+    }
+
+    public final int search(int gpos, int start, int range, int option) {
+        try {
+            return searchCommon(gpos, start, range, option, false);
         } catch (InterruptedException ex) {
             return INTERRUPTED;
         }
     }
 
     public final int searchInterruptible(int start, int range, int option) throws InterruptedException {
+        return searchCommon(start, start, range, option, true);
+    }
+
+    public final int searchInterruptible(int gpos, int start, int range, int option) throws InterruptedException {
+        return searchCommon(gpos, start, range, option, true);
+    }
+
+    private final int searchCommon(int gpos, int start, int range, int option, boolean interrupt) throws InterruptedException {
+        if (timeout != -1) startTime = System.nanoTime();
         int s, prev;
         int origStart = start;
         int origRange = range;
 
-        if (Config.DEBUG_SEARCH) {
-            Config.log.println("onig_search (entry point): "+
-            		"str: " + str +
-                    ", end: " + (end - str) +
-                    ", start: " + (start - str) +
-                    ", range " + (range - str));
-        }
+        if (Config.DEBUG_SEARCH) debugSearch(str, end, start, range);
 
         if (start > end || start < str) return FAILED;
 
@@ -344,7 +356,11 @@ public abstract class Matcher extends IntHolder {
                 /* search start-position only */
                 // !begin_position:!
                 if (range > start) {
-                    range = start + 1;
+                    if (gpos > start) {
+                        if (gpos < range) range = gpos + 1;
+                    } else {
+                        range = start + 1;
+                    }
                 } else {
                     range = start;
                 }
@@ -388,7 +404,11 @@ public abstract class Matcher extends IntHolder {
             } else if ((regex.anchor & AnchorType.ANYCHAR_STAR_ML) != 0) {
                 // goto !begin_position;!
                 if (range > start) {
-                    range = start + 1;
+                    if (gpos > start) {
+                        if (gpos < range) range = gpos + 1;
+                    } else {
+                        range = start + 1;
+                    }
                 } else {
                     range = start;
                 }
@@ -396,32 +416,25 @@ public abstract class Matcher extends IntHolder {
 
         } else if (str == end) { /* empty string */
             // empty address ?
-            if (Config.DEBUG_SEARCH) {
-                Config.log.println("onig_search: empty string.");
-            }
+            if (Config.DEBUG_SEARCH) Config.log.println("onig_search: empty string.");
 
             if (regex.thresholdLength == 0) {
                 s = start = str;
                 prev = -1;
-                msaInit(option, start);
+                msaInit(option, start, start);
 
-                if (Config.USE_COMBINATION_EXPLOSION_CHECK) stateCheckBuffClear();
+                if (Config.USE_CEC) stateCheckBuffClear();
 
-                if (matchCheck(end, s, prev)) return match(s);
+                if (matchCheck(end, s, prev, interrupt)) return match(s);
                 return mismatch();
             }
             return FAILED; // goto mismatch_no_msa;
         }
 
-        if (Config.DEBUG_SEARCH) {
-            Config.log.println("onig_search(apply anchor): " +
-                                "end: " + (end - str) +
-                                ", start " + (start - str) +
-                                ", range " + (range - str));
-        }
+        if (Config.DEBUG_SEARCH) debugSearch(str, end, start, range);
 
-        msaInit(option, origStart);
-        if (Config.USE_COMBINATION_EXPLOSION_CHECK) {
+        msaInit(option, origStart, gpos);
+        if (Config.USE_CEC) {
             int offset = Math.min(start, range) - str;
             stateCheckBuffInit(end - str, offset, regex.numCombExpCheck);
         }
@@ -434,7 +447,7 @@ public abstract class Matcher extends IntHolder {
                 prev = 0; // -1
             }
 
-            if (regex.searchAlgorithm != SearchAlgorithm.NONE) {
+            if (regex.forward != null) {
                 int schRange = range;
                 if (regex.dMax != 0) {
                     if (regex.dMax == MinMaxLen.INFINITE_DISTANCE) {
@@ -454,7 +467,7 @@ public abstract class Matcher extends IntHolder {
                             prev = value;
                         }
                         while (s <= high) {
-                            if (matchCheck(origRange, s, prev)) return match(s); // ???
+                            if (matchCheck(origRange, s, prev, interrupt)) return match(s); // ???
                             prev = s;
                             s += enc.length(bytes, s, end);
                         }
@@ -466,24 +479,30 @@ public abstract class Matcher extends IntHolder {
 
                     if ((regex.anchor & AnchorType.ANYCHAR_STAR) != 0) {
                         do {
-                            if (matchCheck(origRange, s, prev)) return match(s);
+                            if (matchCheck(origRange, s, prev, interrupt)) return match(s);
                             prev = s;
                             s += enc.length(bytes, s, end);
+
+                            if ((regex.anchor & (AnchorType.LOOK_BEHIND | AnchorType.PREC_READ_NOT)) == 0) {
+                                while (!enc.isNewLine(bytes, prev, end) && s < range) {
+                                    prev = s;
+                                    s += enc.length(bytes, s, end);
+                                }
+                            }
                         } while (s < range);
                         return mismatch();
                     }
-
                 }
             }
 
             do {
-                if (matchCheck(origRange, s, prev)) return match(s);
+                if (matchCheck(origRange, s, prev, interrupt)) return match(s);
                 prev = s;
                 s += enc.length(bytes, s, end);
             } while (s < range);
 
             if (s == range) { /* because empty match with /$/. */
-                if (matchCheck(origRange, s, prev)) return match(s);
+                if (matchCheck(origRange, s, prev, interrupt)) return match(s);
             }
         } else { /* backward search */
             if (Config.USE_MATCH_RANGE_MUST_BE_INSIDE_OF_SPECIFIED_RANGE) {
@@ -492,7 +511,7 @@ public abstract class Matcher extends IntHolder {
                 }
             }
 
-            if (regex.searchAlgorithm != SearchAlgorithm.NONE) {
+            if (regex.backward != null) {
                 int adjrange;
                 if (range < end) {
                     adjrange = enc.leftAdjustCharHead(bytes, str, range, end);
@@ -507,7 +526,7 @@ public abstract class Matcher extends IntHolder {
                         if (s > high) s = high;
                         while (s != -1 && s >= low) {
                             prev = enc.prevCharHead(bytes, str, s, end);
-                            if (matchCheck(origStart, s, prev)) return match(s);
+                            if (matchCheck(origStart, s, prev, interrupt)) return match(s);
                             s = prev;
                         }
                     } while (s >= range);
@@ -534,7 +553,7 @@ public abstract class Matcher extends IntHolder {
 
             do {
                 prev = enc.prevCharHead(bytes, str, s, end);
-                if (matchCheck(origStart, s, prev)) return match(s);
+                if (matchCheck(origStart, s, prev, interrupt)) return match(s);
                 s = prev;
             } while (s >= range);
 
@@ -542,7 +561,7 @@ public abstract class Matcher extends IntHolder {
         return mismatch();
     }
 
-    private boolean endBuf(int start, int range, int minSemiEnd, int maxSemiEnd) {
+    private final boolean endBuf(int start, int range, int minSemiEnd, int maxSemiEnd) {
         if ((maxSemiEnd - str) < regex.anchorDmin) return true; // mismatch_no_msa;
 
         if (range > start) {
@@ -571,11 +590,11 @@ public abstract class Matcher extends IntHolder {
         return false;
     }
 
-    private int match(int s) {
+    private final int match(int s) {
         return s - str; // sstart ???
     }
 
-    private int mismatch() {
+    private final int mismatch() {
         if (Config.USE_FIND_LONGEST_SEARCH_ALL_OF_RANGE) {
             if (msaBestLen >= 0) {
                 int s = msaBestS;
@@ -584,5 +603,61 @@ public abstract class Matcher extends IntHolder {
         }
         // falls through finish:
         return FAILED;
+    }
+
+    private byte[]icbuf;
+
+    protected final byte[]icbuf() {
+        return icbuf == null ? icbuf = new byte[Config.ENC_MBC_CASE_FOLD_MAXLEN] : icbuf;
+    }
+
+    static boolean isMbcAsciiWord(Encoding enc, byte[]bytes, int p, int end) { // ONIGENC_IS_MBC_ASCII_WORD
+        return ASCIIEncoding.INSTANCE.isCodeCType(enc.mbcToCode(bytes, p, end), CharacterType.WORD);
+    }
+
+    private final void debugForwardSearchRange(int str, int end, int s, int range) {
+        if (Config.DEBUG_SEARCH) {
+            Config.log.println("forward_search_range: " +
+                "str: " + str +
+                ", end: " + end +
+                ", s: " + s +
+                ", range: " + range);
+        }
+    }
+
+    private final void debugForwardSearchRangeSuccess(int str, int low, int high) {
+        if (Config.DEBUG_SEARCH) {
+            Config.log.println("forward_search_range success: " +
+                "low: " + (low - str) +
+                ", high: " + (high - str) +
+                ", dmin: " + regex.dMin +
+                ", dmax: " + regex.dMax);
+        }
+    }
+
+    private final void debugSearch(int str, int end, int start, int range) {
+        if (Config.DEBUG_SEARCH) {
+            Config.log.println("onig_search (entry point): " +
+                "str: " + str +
+                ", end: " + (end - str) +
+                ", start: " + (start - str) +
+                ", range " + (range - str));
+        }
+    }
+
+    private final void debugBackwardSearchRange(int str, int low, int high) {
+        if (Config.DEBUG_SEARCH) {
+            Config.log.println("backward_search_range: "+
+                "low: " + (low - str) +
+                ", high: " + (high - str));
+        }
+    }
+
+    static void debugSearch(String name, int textP, int textEnd, int textRange) {
+        Config.log.println(name + ": text: " + textP + ", text_end: " + textEnd + ", text_range: " + textRange);
+    }
+
+    public void setTimeout(long timeout) {
+        this.timeout = timeout;
     }
 }

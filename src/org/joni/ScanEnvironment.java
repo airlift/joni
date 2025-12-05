@@ -19,27 +19,24 @@
  */
 package org.joni;
 
-import static org.joni.BitStatus.bsClear;
-
 import org.jcodings.Encoding;
+import org.joni.ast.EncloseNode;
 import org.joni.ast.Node;
+import org.joni.constants.SyntaxProperties;
 import org.joni.exception.ErrorMessages;
 import org.joni.exception.InternalException;
 
 public final class ScanEnvironment {
-
-    private static final int SCANENV_MEMNODES_SIZE = 8;
-
-    int option;
+    public int option;
     final int caseFoldFlag;
-    final public Encoding enc;
-    final public Syntax syntax;
+    public final Encoding enc;
+    public final Syntax syntax;
     int captureHistory;
     int btMemStart;
     int btMemEnd;
     int backrefedMem;
 
-    final public Regex reg;
+    public final WarnCallback warnings;
 
     int numCall;
     UnsetAddrList unsetAddrList; // USE_SUBEXP_CALL
@@ -47,52 +44,32 @@ public final class ScanEnvironment {
 
     int numNamed; // USE_NAMED_GROUP
 
-    public Node memNodes[];
+    public EncloseNode[] memNodes;
 
     // USE_COMBINATION_EXPLOSION_CHECK
     int numCombExpCheck;
     int combExpMaxRegNum;
     int currMaxRegNum;
     boolean hasRecursion;
+    private int warningsFlag;
 
     int numPrecReadNotNodes;
-    Node precReadNotNodes[];
+    Node[] precReadNotNodes;
 
-    public ScanEnvironment(Regex regex, Syntax syntax) {
-        this.reg = regex;
+    ScanEnvironment(Regex regex, Syntax syntax, WarnCallback warnings) {
+        this.syntax = syntax;
+        this.warnings = warnings;
         option = regex.options;
         caseFoldFlag = regex.caseFoldFlag;
         enc = regex.enc;
-        this.syntax = syntax;
     }
 
-    public void clear() {
-        captureHistory = bsClear();
-        btMemStart = bsClear();
-        btMemEnd = bsClear();
-        backrefedMem = bsClear();
-
-        numCall = 0;
-        numMem = 0;
-
-        numNamed = 0;
-
-        memNodes = null;
-
-        numCombExpCheck = 0;
-        combExpMaxRegNum = 0;
-        currMaxRegNum = 0;
-        hasRecursion = false;
-
-        numPrecReadNotNodes = 0;
-        precReadNotNodes = null;
-    }
-
-    public int addMemEntry() {
+    int addMemEntry() {
+        if (numMem >= Config.MAX_CAPTURE_GROUP_NUM) throw new InternalException(ErrorMessages.TOO_MANY_CAPTURE_GROUPS);
         if (numMem++ == 0) {
-            memNodes = new Node[SCANENV_MEMNODES_SIZE];
+            memNodes = new EncloseNode[Config.SCANENV_MEMNODES_SIZE];
         } else if (numMem >= memNodes.length) {
-            Node[]tmp = new Node[memNodes.length << 1];
+            EncloseNode[]tmp = new EncloseNode[memNodes.length << 1];
             System.arraycopy(memNodes, 0, tmp, 0, memNodes.length);
             memNodes = tmp;
         }
@@ -100,18 +77,19 @@ public final class ScanEnvironment {
         return numMem;
     }
 
-    public void setMemNode(int num, Node node) {
+    void setMemNode(int num, EncloseNode node) {
         if (numMem >= num) {
             memNodes[num] = node;
         } else {
-            throw new InternalException(ErrorMessages.ERR_PARSER_BUG);
+            throw new InternalException(ErrorMessages.PARSER_BUG);
         }
     }
 
-    public void pushPrecReadNotNode(Node node) {
+
+    void pushPrecReadNotNode(Node node) {
         numPrecReadNotNodes++;
         if (precReadNotNodes == null) {
-            precReadNotNodes = new Node[SCANENV_MEMNODES_SIZE];
+            precReadNotNodes = new Node[Config.SCANENV_MEMNODES_SIZE];
         } else if (numPrecReadNotNodes >= precReadNotNodes.length) {
             Node[]tmp = new Node[precReadNotNodes.length << 1];
             System.arraycopy(precReadNotNodes, 0, tmp, 0, precReadNotNodes.length);
@@ -120,21 +98,21 @@ public final class ScanEnvironment {
         precReadNotNodes[numPrecReadNotNodes - 1] = node;
     }
 
-    public void popPrecReadNotNode(Node node) {
+    void popPrecReadNotNode(Node node) {
         if (precReadNotNodes != null && precReadNotNodes[numPrecReadNotNodes - 1] == node) {
             precReadNotNodes[numPrecReadNotNodes - 1] = null;
             numPrecReadNotNodes--;
         }
     }
 
-    public Node currentPrecReadNotNode() {
+    Node currentPrecReadNotNode() {
         if (numPrecReadNotNodes > 0) {
             return precReadNotNodes[numPrecReadNotNodes - 1];
         }
         return null;
     }
 
-    public int convertBackslashValue(int c) {
+    int convertBackslashValue(int c) {
         if (syntax.opEscControlChars()) {
             switch (c) {
             case 'n': return '\n';
@@ -145,28 +123,42 @@ public final class ScanEnvironment {
             case 'b': return '\010';
             case 'e': return '\033';
             case 'v':
-                if (syntax.op2EscVVtab()) return 11; // ???
+                if (syntax.op2EscVVtab()) return 11; // '\v'
                 break;
             default:
-                break;
+                if (('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')) unknownEscWarn(String.valueOf((char)c));
             }
         }
         return c;
     }
 
     void ccEscWarn(String s) {
-        if (Config.USE_WARN) {
+        if (warnings != WarnCallback.NONE) {
             if (syntax.warnCCOpNotEscaped() && syntax.backSlashEscapeInCC()) {
-                reg.warnings.warn("character class has '" + s + "' without escape");
+                warnings.warn("character class has '" + s + "' without escape");
             }
         }
     }
 
+    void unknownEscWarn(String s) {
+        if (warnings != WarnCallback.NONE) {
+            warnings.warn("Unknown escape \\" + s + " is ignored");
+        }
+    }
+
     void closeBracketWithoutEscapeWarn(String s) {
-        if (Config.USE_WARN) {
+        if (warnings != WarnCallback.NONE) {
             if (syntax.warnCCOpNotEscaped()) {
-                reg.warnings.warn("regular expression has '" + s + "' without escape");
+                warnings.warn("regular expression has '" + s + "' without escape");
             }
+        }
+    }
+
+    void ccDuplicateWarn() {
+        if (syntax.warnCCDup() && (warningsFlag & SyntaxProperties.WARN_CC_DUP) == 0) {
+            warningsFlag |= SyntaxProperties.WARN_CC_DUP;
+            // FIXME: #34 points out problem and what it will take to uncomment this (we were getting erroneous versions of this)
+            // warnings.warn("character class has duplicated range");
         }
     }
 }

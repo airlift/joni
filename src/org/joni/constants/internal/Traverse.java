@@ -17,15 +17,10 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-package org.joni.constants;
+package org.joni.constants.internal;
 
-public interface Arguments {
-    final int SPECIAL       = -1;
-    final int NON           = 0;
-    final int RELADDR       = 1;
-    final int ABSADDR       = 2;
-    final int LENGTH        = 3;
-    final int MEMNUM        = 4;
-    final int OPTION        = 5;
-    final int STATE_CHECK   = 6;
+public interface Traverse {
+    int TRAVERSE_CALLBACK_AT_FIRST = 1;
+    int TRAVERSE_CALLBACK_AT_LAST = 2;
+    int TRAVERSE_CALLBACK_AT_BOTH = TRAVERSE_CALLBACK_AT_FIRST | TRAVERSE_CALLBACK_AT_LAST;
 }

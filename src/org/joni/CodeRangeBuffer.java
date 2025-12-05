@@ -25,15 +25,10 @@ import org.joni.exception.ValueException;
 
 public final class CodeRangeBuffer {
     private static final int INIT_MULTI_BYTE_RANGE_SIZE = 5;
-    private static final int ALL_MULTI_BYTE_RANGE = 0x7fffffff;
+    public static final int LAST_CODE_POINT = 0x7fffffff;
 
-    int[]p;
-    int used;
-
-    public CodeRangeBuffer(int[]ranges) {
-        p = ranges;
-        used = ranges[0] + 1;
-    }
+    private int[]p;
+    private int used;
 
     public CodeRangeBuffer() {
         p = new int[INIT_MULTI_BYTE_RANGE_SIZE];
@@ -44,29 +39,14 @@ public final class CodeRangeBuffer {
         return p;
     }
 
+    public int getUsed() {
+        return used;
+    }
+
     private CodeRangeBuffer(CodeRangeBuffer orig) {
         p = new int[orig.p.length];
         System.arraycopy(orig.p, 0, p, 0, p.length);
         used = orig.used;
-    }
-
-    public String toString() {
-        StringBuilder buf = new StringBuilder();
-        buf.append("CodeRange");
-        buf.append("\n  used: " + used);
-        buf.append("\n  code point: " + p[0]);
-        buf.append("\n  ranges: ");
-
-        for (int i=0; i<p[0]; i++) {
-            buf.append("[" + rangeNumToString(p[i * 2 + 1]) + ".." + rangeNumToString(p[i * 2 + 2]) + "]");
-            if (i > 0 && i % 6 == 0) buf.append("\n          ");
-        }
-
-        return buf.toString();
-    }
-
-    private static String rangeNumToString(int num){
-        return "0x" + Integer.toString(num, 16);
     }
 
     public void expand(int low) {
@@ -109,42 +89,50 @@ public final class CodeRangeBuffer {
         if (used < u) used = u;
     }
 
+    @Override
     public CodeRangeBuffer clone() {
         return new CodeRangeBuffer(this);
     }
 
-    // ugly part: these methods should be made OO
     // add_code_range_to_buf
-    public static CodeRangeBuffer addCodeRangeToBuff(CodeRangeBuffer pbuf, int from, int to) {
+    public static CodeRangeBuffer addCodeRangeToBuff(CodeRangeBuffer pbuf, ScanEnvironment env, int from, int to) {
+        return addCodeRangeToBuff(pbuf, env, from, to, true);
+    }
+
+    public static CodeRangeBuffer addCodeRangeToBuff(CodeRangeBuffer pbuf, ScanEnvironment env, int from, int to, boolean checkDup) {
         if (from > to) {
             int n = from;
             from = to;
             to = n;
         }
 
-        if (pbuf == null) pbuf = new CodeRangeBuffer(); // move to CClassNode
+        int n;
 
-        int[]p = pbuf.p;
-        int n = p[0];
+        if (pbuf == null) {
+            pbuf = new CodeRangeBuffer(); // move to CClassNode
+            n = 0;
+        } else {
+            n = pbuf.p[0];
+        }
 
-        int low = 0;
-        int bound = n;
+        int[] data = pbuf.p; // data = bbuf.p
+        final int dataOff = 1; // data++
 
-        while (low < bound) {
+        int bound = from == 0 ? 0 : n;
+        int low;
+        for (low = 0; low < bound; ) {
             int x = (low + bound) >>> 1;
-            if (from > p[x * 2 + 2]) {
+            if (from - 1 > data[dataOff + x * 2 + 1]) {
                 low = x + 1;
             } else {
                 bound = x;
             }
         }
 
-        int high = low;
-        bound = n;
-
-        while (high < bound) {
+        int high = to == LAST_CODE_POINT ? n : low;
+        for (bound = n; high < bound; ) {
             int x = (high + bound) >>> 1;
-            if (to >= p[x * 2 + 1] - 1) {
+            if (to + 1 >= data[dataOff + x * 2]) {
                 high = x + 1;
             } else {
                 bound = x;
@@ -153,20 +141,26 @@ public final class CodeRangeBuffer {
 
         int incN = low + 1 - high;
 
-        if (n + incN > Config.MAX_MULTI_BYTE_RANGES_NUM) throw new ValueException(ErrorMessages.ERR_TOO_MANY_MULTI_BYTE_RANGES);
+        if (n + incN > Config.MAX_MULTI_BYTE_RANGES_NUM) throw new ValueException(ErrorMessages.TOO_MANY_MULTI_BYTE_RANGES);
 
         if (incN != 1) {
-            if (from > p[low * 2 + 1]) from = p[low * 2 + 1];
-            if (to < p[(high - 1) * 2 + 2]) to = p[(high - 1) * 2 + 2];
+            if (checkDup) {
+                if (from <= data[dataOff + low * 2 + 1] && (data[dataOff + low * 2] <= from || data[dataOff + low * 2 + 1] <= to)) env.ccDuplicateWarn();
+            }
+
+            if (from > data[dataOff + low * 2]) from = data[dataOff + low * 2];
+            if (to < data[dataOff + (high - 1) * 2 + 1]) to = data[dataOff + (high - 1) * 2 + 1];
         }
 
-        if (incN != 0 && high < n) {
+        if (incN != 0) {
             int fromPos = 1 + high * 2;
             int toPos = 1 + (low + 1) * 2;
-            int size = (n - high) * 2;
 
             if (incN > 0) {
-                pbuf.moveRight(fromPos, toPos, size);
+                if (high < n) {
+                    int size = (n - high) * 2;
+                    pbuf.moveRight(fromPos, toPos, size);
+                }
             } else {
                 pbuf.moveLeftAndReduce(fromPos, toPos);
             }
@@ -184,39 +178,48 @@ public final class CodeRangeBuffer {
 
     // add_code_range, be aware of it returning null!
     public static CodeRangeBuffer addCodeRange(CodeRangeBuffer pbuf, ScanEnvironment env, int from, int to) {
+        return addCodeRange(pbuf, env, from, to, true);
+    }
+
+    public static CodeRangeBuffer addCodeRange(CodeRangeBuffer pbuf, ScanEnvironment env, int from, int to, boolean checkDup) {
         if (from >to) {
             if (env.syntax.allowEmptyRangeInCC()) {
                 return pbuf;
             } else {
-                throw new ValueException(ErrorMessages.ERR_EMPTY_RANGE_IN_CHAR_CLASS);
+                throw new ValueException(ErrorMessages.EMPTY_RANGE_IN_CHAR_CLASS);
             }
         }
-        return addCodeRangeToBuff(pbuf, from, to);
+        return addCodeRangeToBuff(pbuf, env, from, to, checkDup);
     }
 
+    private static int mbcodeStartPosition(Encoding enc) {
+        return enc.minLength() > 1 ? 0 : 0x80;
+    }
+
+
     // SET_ALL_MULTI_BYTE_RANGE
-    protected static CodeRangeBuffer setAllMultiByteRange(Encoding enc, CodeRangeBuffer pbuf) {
-        return addCodeRangeToBuff(pbuf, enc.mbcodeStartPosition(), ALL_MULTI_BYTE_RANGE);
+    protected static CodeRangeBuffer setAllMultiByteRange(ScanEnvironment env, CodeRangeBuffer pbuf) {
+        return addCodeRangeToBuff(pbuf, env, mbcodeStartPosition(env.enc), LAST_CODE_POINT);
     }
 
     // ADD_ALL_MULTI_BYTE_RANGE
-    public static CodeRangeBuffer addAllMultiByteRange(Encoding enc, CodeRangeBuffer pbuf) {
-        if (!enc.isSingleByte()) return setAllMultiByteRange(enc, pbuf);
+    public static CodeRangeBuffer addAllMultiByteRange(ScanEnvironment env, CodeRangeBuffer pbuf) {
+        if (!env.enc.isSingleByte()) return setAllMultiByteRange(env, pbuf);
         return pbuf;
     }
 
     // not_code_range_buf
-    public static CodeRangeBuffer notCodeRangeBuff(Encoding enc, CodeRangeBuffer bbuf) {
+    public static CodeRangeBuffer notCodeRangeBuff(ScanEnvironment env, CodeRangeBuffer bbuf) {
         CodeRangeBuffer pbuf = null;
 
-        if (bbuf == null) return setAllMultiByteRange(enc, pbuf);
+        if (bbuf == null) return setAllMultiByteRange(env, pbuf);
 
         int[]p = bbuf.p;
         int n = p[0];
 
-        if (n <= 0) return setAllMultiByteRange(enc, pbuf);
+        if (n <= 0) return setAllMultiByteRange(env, pbuf);
 
-        int pre = enc.mbcodeStartPosition();
+        int pre = mbcodeStartPosition(env.enc);
 
         int from;
         int to = 0;
@@ -224,24 +227,24 @@ public final class CodeRangeBuffer {
             from = p[i * 2 + 1];
             to = p[i * 2 + 2];
             if (pre <= from - 1) {
-                pbuf = addCodeRangeToBuff(pbuf, pre, from - 1);
+                pbuf = addCodeRangeToBuff(pbuf, env, pre, from - 1);
             }
-            if (to == ALL_MULTI_BYTE_RANGE) break;
+            if (to == LAST_CODE_POINT) break;
             pre = to + 1;
         }
 
-        if (to < ALL_MULTI_BYTE_RANGE) pbuf = addCodeRangeToBuff(pbuf, to + 1, ALL_MULTI_BYTE_RANGE);
+        if (to < LAST_CODE_POINT) pbuf = addCodeRangeToBuff(pbuf, env, to + 1, LAST_CODE_POINT);
         return pbuf;
     }
 
     // or_code_range_buf
-    public static CodeRangeBuffer orCodeRangeBuff(Encoding enc, CodeRangeBuffer bbuf1, boolean not1,
+    public static CodeRangeBuffer orCodeRangeBuff(ScanEnvironment env, CodeRangeBuffer bbuf1, boolean not1,
                                                                 CodeRangeBuffer bbuf2, boolean not2) {
         CodeRangeBuffer pbuf = null;
 
         if (bbuf1 == null && bbuf2 == null) {
             if (not1 || not2) {
-                return setAllMultiByteRange(enc, pbuf);
+                return setAllMultiByteRange(env, pbuf);
             }
             return null;
         }
@@ -256,12 +259,12 @@ public final class CodeRangeBuffer {
 
         if (bbuf1 == null) {
             if (not1) {
-                return setAllMultiByteRange(enc, pbuf);
+                return setAllMultiByteRange(env, pbuf);
             } else {
                 if (!not2) {
                     return bbuf2.clone();
                 } else {
-                    return notCodeRangeBuff(enc, bbuf2);
+                    return notCodeRangeBuff(env, bbuf2);
                 }
             }
         }
@@ -277,7 +280,7 @@ public final class CodeRangeBuffer {
         if (!not2 && !not1) { /* 1 OR 2 */
             pbuf = bbuf2.clone();
         } else if (!not1) { /* 1 OR (not 2) */
-            pbuf = notCodeRangeBuff(enc, bbuf2);
+            pbuf = notCodeRangeBuff(env, bbuf2);
         }
 
         int[]p1 = bbuf1.p;
@@ -286,14 +289,14 @@ public final class CodeRangeBuffer {
         for (int i=0; i<n1; i++) {
             int from = p1[i * 2 + 1];
             int to = p1[i * 2 + 2];
-            pbuf = addCodeRangeToBuff(pbuf, from, to);
+            pbuf = addCodeRangeToBuff(pbuf, env, from, to);
         }
 
         return pbuf;
     }
 
     // and_code_range1
-    public static CodeRangeBuffer andCodeRange1(CodeRangeBuffer pbuf, int from1, int to1, int[]data, int n) {
+    public static CodeRangeBuffer andCodeRange1(CodeRangeBuffer pbuf, ScanEnvironment env, int from1, int to1, int[]data, int n) {
         for (int i=0; i<n; i++) {
             int from2 = data[i * 2 + 1];
             int to2 = data[i * 2 + 2];
@@ -306,7 +309,7 @@ public final class CodeRangeBuffer {
             } else if (from2 <= to1) {
                 if (to2 < to1) {
                     if (from1 <= from2 - 1) {
-                        pbuf = addCodeRangeToBuff(pbuf, from1, from2 - 1);
+                        pbuf = addCodeRangeToBuff(pbuf, env, from1, from2 - 1);
                     }
                     from1 = to2 + 1;
                 } else {
@@ -319,7 +322,7 @@ public final class CodeRangeBuffer {
         }
 
         if (from1 <= to1) {
-            pbuf = addCodeRangeToBuff(pbuf, from1, to1);
+            pbuf = addCodeRangeToBuff(pbuf, env, from1, to1);
         }
 
         return pbuf;
@@ -327,7 +330,7 @@ public final class CodeRangeBuffer {
 
     // and_code_range_buf
     public static CodeRangeBuffer andCodeRangeBuff(CodeRangeBuffer bbuf1, boolean not1,
-                                                   CodeRangeBuffer bbuf2, boolean not2) {
+                                                   CodeRangeBuffer bbuf2, boolean not2, ScanEnvironment env) {
         CodeRangeBuffer pbuf = null;
 
         if (bbuf1 == null) {
@@ -364,17 +367,37 @@ public final class CodeRangeBuffer {
                     if (to2 < from1) continue;
                     int from = from1 > from2 ? from1 : from2;
                     int to = to1 < to2 ? to1 : to2;
-                    pbuf = addCodeRangeToBuff(pbuf, from, to);
+                    pbuf = addCodeRangeToBuff(pbuf, env, from, to);
                 }
             }
         } else if (!not1) { /* 1 AND (not 2) */
             for (int i=0; i<n1; i++) {
                 int from1 = p1[i * 2 + 1];
                 int to1 = p1[i * 2 + 2];
-                pbuf = andCodeRange1(pbuf, from1, to1, p2, n2);
+                pbuf = andCodeRange1(pbuf, env, from1, to1, p2, n2);
             }
         }
 
         return pbuf;
+    }
+
+    @Override
+    public String toString() {
+        StringBuilder buf = new StringBuilder();
+        buf.append("CodeRange");
+        buf.append("\n  used: " + used);
+        buf.append(", size: " + p[0]);
+        buf.append("\n  ranges: ");
+
+        for (int i=0; i<p[0]; i++) {
+            buf.append("[" + rangeNumToString(p[i * 2 + 1]) + ".." + rangeNumToString(p[i * 2 + 2]) + "]");
+            if (i > 0 && i % 6 == 0) buf.append("\n          ");
+        }
+
+        return buf.toString();
+    }
+
+    private static String rangeNumToString(int num){
+        return "0x" + Integer.toString(num, 16);
     }
 }

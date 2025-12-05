@@ -20,28 +20,29 @@
 package org.joni;
 
 import static org.joni.BitStatus.bsAt;
+import static org.joni.Config.USE_SUNDAY_QUICK_SEARCH;
 import static org.joni.Option.isCaptureGroup;
 import static org.joni.Option.isDontCaptureGroup;
 
-import java.util.IllegalFormatConversionException;
+import java.nio.charset.Charset;
+import java.util.Collections;
 import java.util.Iterator;
 
+import org.jcodings.CaseFoldCodeItem;
 import org.jcodings.Encoding;
+import org.jcodings.EncodingDB;
 import org.jcodings.specific.ASCIIEncoding;
 import org.jcodings.specific.UTF8Encoding;
 import org.jcodings.util.BytesHash;
-import org.joni.constants.AnchorType;
+import org.joni.constants.internal.AnchorType;
 import org.joni.exception.ErrorMessages;
 import org.joni.exception.InternalException;
 import org.joni.exception.ValueException;
 
 public final class Regex {
-
     int[] code;             /* compiled pattern */
     int codeLength;
-    boolean stackNeeded;
-    Object[]operands;       /* e.g. shared CClassNode */
-    int operandLength;
+    boolean requireStack;
 
     int numMem;             /* used memory(...) num counted from 1 */
     int numRepeat;          /* OP_REPEAT/OP_REPEAT_NG id-counter */
@@ -57,20 +58,19 @@ public final class Regex {
     int[]repeatRangeLo;
     int[]repeatRangeHi;
 
-    public WarnCallback warnings;
-    public MatcherFactory factory;
+    MatcherFactory factory;
 
     final Encoding enc;
     int options;
     int userOptions;
     Object userObject;
-    //final Syntax syntax;
     final int caseFoldFlag;
 
-    BytesHash<NameEntry> nameTable;        // named entries
+    private BytesHash<NameEntry> nameTable; // named entries
 
     /* optimization info (string search, char-map and anchors) */
-    SearchAlgorithm searchAlgorithm;        /* optimize flag */
+    Search.Forward forward;                 /* optimize flag */
+    Search.Backward backward;
     int thresholdLength;                    /* search str-length for apply optimize */
     int anchor;                             /* BEGIN_BUF, BEGIN_POS, (SEMI_)END_BUF */
     int anchorDmin;                         /* (SEMI_)END_BUF anchor distance */
@@ -87,8 +87,20 @@ public final class Regex {
     int dMin;                               /* min-distance of exact or map */
     int dMax;                               /* max-distance of exact or map */
 
-    byte[][]templates;
+    byte[][]templates;                      /* fixed pattern strings not embedded in bytecode */
     int templateNum;
+
+    private static final Encoding DEFAULT_ENCODING;
+    static {
+        Encoding defaultEncoding;
+        EncodingDB.Entry entry = EncodingDB.getEncodings().get(Charset.defaultCharset().name().getBytes());
+        if (entry == null) {
+            defaultEncoding = UTF8Encoding.INSTANCE;
+        } else {
+            defaultEncoding = entry.getEncoding();
+        }
+        DEFAULT_ENCODING = defaultEncoding;
+    }
 
     public Regex(CharSequence cs) {
         this(cs.toString());
@@ -138,10 +150,13 @@ public final class Regex {
 
     // onig_alloc_init
     public Regex(byte[]bytes, int p, int end, int option, int caseFoldFlag, Encoding enc, Syntax syntax, WarnCallback warnings) {
+        if (Config.REGEX_MAX_LENGTH > 0 && (end - p) > Config.REGEX_MAX_LENGTH) {
+            throw new ValueException(ErrorMessages.REGEX_TOO_LONG);
+        }
 
         if ((option & (Option.DONT_CAPTURE_GROUP | Option.CAPTURE_GROUP)) ==
             (Option.DONT_CAPTURE_GROUP | Option.CAPTURE_GROUP)) {
-            throw new ValueException(ErrorMessages.ERR_INVALID_COMBINATION_OF_OPTIONS);
+            throw new ValueException(ErrorMessages.INVALID_COMBINATION_OF_OPTIONS);
         }
 
         if ((option & Option.NEGATE_SINGLELINE) != 0) {
@@ -154,19 +169,31 @@ public final class Regex {
         this.enc = enc;
         this.options = option;
         this.caseFoldFlag = caseFoldFlag;
-        this.warnings = warnings;
-
-        new Analyser(new ScanEnvironment(this, syntax), bytes, p, end).compile();
-
-        this.warnings = null;
+        new Analyser(this, syntax, bytes, p, end, warnings).compile();
     }
 
     public Matcher matcher(byte[]bytes) {
         return matcher(bytes, 0, bytes.length);
     }
 
+    public Matcher matcherNoRegion(byte[]bytes) {
+        return matcherNoRegion(bytes, 0, bytes.length);
+    }
+
     public Matcher matcher(byte[]bytes, int p, int end) {
-        return factory.create(this, bytes, p, end);
+        return factory.create(this, numMem == 0 ? null : Region.newRegion(numMem + 1), bytes, p, end);
+    }
+
+    public Matcher matcher(byte[]bytes, int p, int end, long timeout) {
+        return factory.create(this, numMem == 0 ? null : Region.newRegion(numMem + 1), bytes, p, end, timeout);
+    }
+
+    public Matcher matcherNoRegion(byte[]bytes, int p, int end) {
+        return factory.create(this, null, bytes, p, end);
+    }
+
+    public Matcher matcherNoRegion(byte[]bytes, int p, int end, long timeout) {
+        return factory.create(this, null, bytes, p, end, timeout);
     }
 
     public int numberOfCaptures() {
@@ -185,20 +212,7 @@ public final class Regex {
         }
     }
 
-    String nameTableToString() {
-        StringBuilder sb = new StringBuilder();
-
-        if (nameTable != null) {
-            sb.append("name table\n");
-            for (NameEntry ne : nameTable) {
-                sb.append("  " + ne + "\n");
-            }
-            sb.append("\n");
-        }
-        return sb.toString();
-    }
-
-    NameEntry nameFind(byte[]name, int nameP, int nameEnd) {
+    private NameEntry nameFind(byte[]name, int nameP, int nameEnd) {
         if (nameTable != null) return nameTable.get(name, nameP, nameEnd);
         return null;
     }
@@ -217,16 +231,12 @@ public final class Regex {
         }
     }
 
-    public int numberOfNames() {
-        return nameTable == null ? 0 : nameTable.size();
-    }
-
     void nameAdd(byte[]name, int nameP, int nameEnd, int backRef, Syntax syntax) {
-        if (nameEnd - nameP <= 0) throw new ValueException(ErrorMessages.ERR_EMPTY_GROUP_NAME);
+        if (nameEnd - nameP <= 0) throw new ValueException(ErrorMessages.EMPTY_GROUP_NAME);
 
         NameEntry e = null;
         if (nameTable == null) {
-            nameTable = new BytesHash<NameEntry>(); // 13, oni defaults to 5
+            nameTable = new BytesHash<>(); // 13, oni defaults to 5
         } else {
             e = nameFind(name, nameP, nameEnd);
         }
@@ -236,7 +246,7 @@ public final class Regex {
             e = new NameEntry(name, nameP, nameEnd);
             nameTable.putDirect(name, nameP, nameEnd, e);
         } else if (e.backNum >= 1 && !syntax.allowMultiplexDefinitionName()) {
-            throw new ValueException(ErrorMessages.ERR_MULTIPLEX_DEFINED_NAME, new String(name, nameP, nameEnd - nameP));
+            throw new ValueException(ErrorMessages.MULTIPLEX_DEFINED_NAME, new String(name, nameP, nameEnd - nameP));
         }
 
         e.addBackref(backRef);
@@ -247,27 +257,48 @@ public final class Regex {
     }
 
     public int nameToBackrefNumber(byte[]name, int nameP, int nameEnd, Region region) {
+        return nameToBackrefNumber(name, nameP, nameEnd, DEFAULT_ENCODING, region);
+    }
+
+    public int nameToBackrefNumber(byte[]name, int nameP, int nameEnd, Encoding nameEncoding, Region region) {
         NameEntry e = nameToGroupNumbers(name, nameP, nameEnd);
-        if (e == null) throw new ValueException(ErrorMessages.ERR_UNDEFINED_NAME_REFERENCE,
-                                                new String(name, nameP, nameEnd - nameP));
+        if (e == null) throw new ValueException(ErrorMessages.UNDEFINED_NAME_REFERENCE,
+                                                new String(name, nameP, nameEnd - nameP, nameEncoding.getCharset()));
 
         switch(e.backNum) {
         case 0:
-            throw new InternalException(ErrorMessages.ERR_PARSER_BUG);
+            throw new InternalException(ErrorMessages.PARSER_BUG);
         case 1:
             return e.backRef1;
         default:
             if (region != null) {
                 for (int i = e.backNum - 1; i >= 0; i--) {
-                    if (region.beg[e.backRefs[i]] != Region.REGION_NOTPOS) return e.backRefs[i];
+                    if (region.getBeg(e.backRefs[i]) != Region.REGION_NOTPOS) return e.backRefs[i];
                 }
             }
             return e.backRefs[e.backNum - 1];
         }
     }
 
+    String nameTableToString() {
+        StringBuilder sb = new StringBuilder();
+
+        if (nameTable != null) {
+            sb.append("name table\n");
+            for (NameEntry ne : nameTable) {
+                sb.append("  ").append(ne).append("\n");
+            }
+            sb.append("\n");
+        }
+        return sb.toString();
+    }
+
     public Iterator<NameEntry> namedBackrefIterator() {
-        return nameTable.iterator();
+        return nameTable == null ? Collections.<NameEntry>emptyIterator() : nameTable.iterator();
+    }
+
+    public int numberOfNames() {
+        return nameTable == null ? 0 : nameTable.size();
     }
 
     public boolean noNameGroupIsActive(Syntax syntax) {
@@ -280,49 +311,97 @@ public final class Regex {
     }
 
     /* set skip map for Boyer-Moor search */
-    void setupBMSkipMap() {
+    boolean setupBMSkipMap(boolean ignoreCase) {
         byte[]bytes = exact;
-        int p = exactP;
+        int s = exactP;
         int end = exactEnd;
-        int len = end - p;
+        int len = end - s;
+        int clen;
+        CaseFoldCodeItem[]items = CaseFoldCodeItem.EMPTY_FOLD_CODES;
+        byte[]buf = new byte[Config.ENC_GET_CASE_FOLD_CODES_MAX_NUM * Config.ENC_MBC_CASE_FOLD_MAXLEN];
 
-        if (len < Config.CHAR_TABLE_SIZE) {
-            // map/skip
-            if (map == null) map = new byte[Config.CHAR_TABLE_SIZE];
+        final int ilen = USE_SUNDAY_QUICK_SEARCH ? len : len - 1;
+        if (Config.USE_BYTE_MAP || len < Config.CHAR_TABLE_SIZE) {
+            if (map == null) map = new byte[Config.CHAR_TABLE_SIZE]; // map/skip
+            for (int i = 0; i < Config.CHAR_TABLE_SIZE; i++) map[i] = (byte)(USE_SUNDAY_QUICK_SEARCH ? len + 1 : len);
 
-            for (int i=0; i<Config.CHAR_TABLE_SIZE; i++) map[i] = (byte)len;
-            for (int i=0; i<len-1; i++) map[bytes[p + i] & 0xff] = (byte)(len - 1 -i); // oxff ??
+            for (int i = 0; i < ilen; i += clen) {
+                if (ignoreCase) items = enc.caseFoldCodesByString(caseFoldFlag, bytes, s + i, end);
+                clen = setupBMSkipMapCheck(bytes, s + i, end, items, buf);
+                if (clen == 0) return true;
+
+                for (int j = 0; j < clen; j++) {
+                    map[bytes[s + i + j] & 0xff] = (byte)(ilen - i - j);
+                    for (int k = 0; k < items.length; k++) {
+                        map[buf[k * Config.ENC_GET_CASE_FOLD_CODES_MAX_NUM + j] & 0xff] = (byte)(ilen - i - j);
+                    }
+                }
+            }
         } else {
             if (intMap == null) intMap = new int[Config.CHAR_TABLE_SIZE];
+            for (int i = 0; i < Config.CHAR_TABLE_SIZE; i++) intMap[i] = (USE_SUNDAY_QUICK_SEARCH ? len + 1 : len);
 
-            for (int i=0; i<len-1; i++) intMap[bytes[p + i] & 0xff] = len - 1 - i; // oxff ??
+            for (int i = 0; i < ilen; i += clen) {
+                if (ignoreCase) items = enc.caseFoldCodesByString(caseFoldFlag, bytes, s + i, end);
+                clen = setupBMSkipMapCheck(bytes, s + i, end, items, buf);
+                if (clen == 0) return true;
+
+                for (int j = 0; j < clen; j++) {
+                    intMap[bytes[s + i + j] & 0xff] = ilen - i - j;
+                    for (int k = 0; k < items.length; k++) {
+                        intMap[buf[k * Config.ENC_GET_CASE_FOLD_CODES_MAX_NUM + j] & 0xff] = ilen - i - j;
+                    }
+                }
+            }
         }
+        return false;
     }
 
-    void setExactInfo(OptExactInfo e) {
+    private int setupBMSkipMapCheck(byte[]bytes, int p, int end, CaseFoldCodeItem[]items, byte[]buf) {
+        int clen = enc.length(bytes, p, end);
+        if (p + clen > end) clen = end - p;
+        for (int j = 0; j < items.length; j++) {
+            if (items[j].code.length != 1 || items[j].byteLen != clen) return 0;
+            int flen = enc.codeToMbc(items[j].code[0], buf, j * Config.ENC_GET_CASE_FOLD_CODES_MAX_NUM);
+            if (flen != clen) return 0;
+        }
+        return clen;
+    }
+
+    void setOptimizeExactInfo(OptExactInfo e) {
         if (e.length == 0) return;
 
         // shall we copy that ?
         exact = e.bytes;
         exactP = 0;
         exactEnd = e.length;
+        boolean allowReverse = enc.isReverseMatchAllowed(exact, exactP, exactEnd);
 
-        if (e.ignoreCase) {
-            // encodings won't return toLowerTable for case insensitive search if it's not safe to use it directly
-            searchAlgorithm = enc.toLowerCaseTable() != null ? SearchAlgorithm.SLOW_IC_SB : new SearchAlgorithm.SLOW_IC(this);
-        } else {
-            boolean allowReverse = enc.isReverseMatchAllowed(exact, exactP, exactEnd);
-
+        if (e.ignoreCase > 0) {
             if (e.length >= 3 || (e.length >= 2 && allowReverse)) {
-                setupBMSkipMap();
-                if (allowReverse) {
-                    searchAlgorithm = SearchAlgorithm.BM;
+                forward = enc.toLowerCaseTable() != null ? Search.SLOW_IC_SB_FORWARD : Search.SLOW_IC_FORWARD;
+                if (!setupBMSkipMap(true)) {
+                    forward = allowReverse ? (enc.toLowerCaseTable() != null ? Search.SLOW_IC_SB_FORWARD : Search.SLOW_IC_FORWARD) : Search.BM_NOT_REV_IC_FORWARD;
+                    // FIXME: put above line in place to work around some failures.  Either BM_IC_FORWARD is broken here or we are choosing it when we shouldn't.
+                    //forward = allowReverse ? Search.BM_IC_FORWARD : Search.BM_NOT_REV_IC_FORWARD;
                 } else {
-                    searchAlgorithm = SearchAlgorithm.BM_NOT_REV;
+                    forward = enc.toLowerCaseTable() != null ? Search.SLOW_IC_SB_FORWARD : Search.SLOW_IC_FORWARD;
                 }
             } else {
-                searchAlgorithm = enc.isSingleByte() ? SearchAlgorithm.SLOW_SB : SearchAlgorithm.SLOW;
+                forward = enc.toLowerCaseTable() != null ? Search.SLOW_IC_SB_FORWARD : Search.SLOW_IC_FORWARD;
             }
+            backward = enc.toLowerCaseTable() != null ? Search.SLOW_IC_SB_BACKWARD : Search.SLOW_IC_BACKWARD;
+        } else {
+            if (e.length >= 3 || (e.length >= 2 && allowReverse)) {
+                if (!setupBMSkipMap(false)) {
+                    forward = allowReverse ? Search.BM_FORWARD : Search.BM_NOT_REV_FORWARD;
+                } else {
+                    forward = enc.isSingleByte() ? Search.SLOW_SB_FORWARD : Search.SLOW_FORWARD;
+                }
+            } else {
+                forward = enc.isSingleByte() ? Search.SLOW_SB_FORWARD : Search.SLOW_FORWARD;
+            }
+            backward = enc.isSingleByte() ? Search.SLOW_SB_BACKWARD : Search.SLOW_BACKWARD;
         }
 
         dMin = e.mmd.min;
@@ -336,7 +415,14 @@ public final class Regex {
     void setOptimizeMapInfo(OptMapInfo m) {
         map = m.map;
 
-        searchAlgorithm = enc.isSingleByte() ? SearchAlgorithm.MAP_SB : SearchAlgorithm.MAP;
+        if (enc.isSingleByte()) {
+            forward = Search.MAP_SB_FORWARD;
+            backward = Search.MAP_SB_BACKWARD;
+        } else {
+            forward = Search.MAP_FORWARD;
+            backward = Search.MAP_BACKWARD;
+        }
+
         dMin = m.mmd.min;
         dMax = m.mmd.max;
 
@@ -351,7 +437,8 @@ public final class Regex {
     }
 
     void clearOptimizeInfo() {
-        searchAlgorithm = SearchAlgorithm.NONE;
+        forward = null;
+        backward = null;
         anchor = 0;
         anchorDmax = 0;
         anchorDmin = 0;
@@ -361,36 +448,9 @@ public final class Regex {
         exactP = exactEnd = 0;
     }
 
-    public String encStringToString(byte[]bytes, int p, int end) {
-        StringBuilder sb = new StringBuilder("\nPATTERN: /");
-
-        if (enc.minLength() > 1) {
-            int p_ = p;
-            while (p_ < end) {
-                int code = enc.mbcToCode(bytes, p_, end);
-                if (code >= 0x80) {
-                    try {
-                        sb.append(String.format(" 0x%04x ", code));
-                    } catch (IllegalFormatConversionException ifce) {
-                        sb.append(code);
-                    }
-                } else {
-                    sb.append((char)code);
-                }
-                p_ += enc.length(bytes, p_, end);
-            }
-        } else {
-            while (p < end) {
-                sb.append(new String(new byte[]{bytes[p]}));
-                p++;
-            }
-        }
-        return sb.append("/").toString();
-    }
-
     public String optimizeInfoToString() {
         String s = "";
-        s += "optimize: " + searchAlgorithm.getName() + "\n";
+        s += "optimize: " + (forward != null ? forward.getName() : "NONE") + "\n";
         s += "  anchor:     " + OptAnchorInfo.anchorToString(anchor);
 
         if ((anchor & AnchorType.END_BUF_MASK) != 0) {
@@ -399,7 +459,7 @@ public final class Regex {
 
         s += "\n";
 
-        if (searchAlgorithm != SearchAlgorithm.NONE) {
+        if (forward != null) {
             s += "  sub anchor: " + OptAnchorInfo.anchorToString(subAnchor) + "\n";
         }
 
@@ -408,7 +468,7 @@ public final class Regex {
 
         if (exact != null) {
             s += "exact: [" + new String(exact, exactP, exactEnd - exactP) + "]: length: " + (exactEnd - exactP) + "\n";
-        } else if (searchAlgorithm == SearchAlgorithm.MAP || searchAlgorithm == SearchAlgorithm.MAP_SB) {
+        } else if (forward == Search.MAP_FORWARD || forward == Search.MAP_SB_FORWARD) {
             int n=0;
             for (int i=0; i<Config.CHAR_TABLE_SIZE; i++) if (map[i] != 0) n++;
 
@@ -453,5 +513,9 @@ public final class Regex {
 
     public Object getUserObject() {
         return userObject;
+    }
+
+    public boolean isLinear() {
+        return !requireStack;
     }
 }

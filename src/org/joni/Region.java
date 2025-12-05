@@ -19,38 +19,38 @@
  */
 package org.joni;
 
-public final class Region {
+public abstract class Region {
     static final int REGION_NOTPOS = -1;
 
-    public final int numRegs;
-    public final int[]beg;
-    public final int[]end;
-    public CaptureTreeNode historyRoot;
+    protected CaptureTreeNode historyRoot;
 
-    public Region(int num) {
-        this.numRegs = num;
-        this.beg = new int[num];
-        this.end = new int[num];
+    public static Region newRegion(int num) {
+        if (num == 1) return new SingleRegion(num);
+        return new MultiRegion(num);
     }
 
-    public Region(int begin, int end) {
-        this.numRegs = 1;
-        this.beg = new int[]{begin};
-        this.end = new int[]{end};
+    public static Region newRegion(int begin, int end) {
+        return new SingleRegion(begin, end);
     }
 
-    public Region clone() {
-        Region region = new Region(numRegs);
-        System.arraycopy(beg, 0, region.beg, 0, beg.length);
-        System.arraycopy(end, 0, region.end, 0, end.length);
-        if (historyRoot != null) region.historyRoot = historyRoot.cloneTree();
-        return region;
-    }
+    @Override
+    public abstract Region clone();
 
+    public abstract int getNumRegs();
+
+    public abstract int getBeg(int index);
+
+    public abstract int setBeg(int index, int value);
+
+    public abstract int getEnd(int index);
+
+    public abstract int setEnd(int index, int value);
+
+    @Override
     public String toString() {
         StringBuilder sb = new StringBuilder();
         sb.append("Region: \n");
-        for (int i=0; i<beg.length; i++) sb.append(" " + i + ": (" + beg[i] + "-" + end[i] + ")");
+        for (int i=0; i<getNumRegs(); i++) sb.append(" " + i + ": (" + getBeg(i) + "-" + getEnd(i) + ")");
         return sb.toString();
     }
 
@@ -58,9 +58,9 @@ public final class Region {
         return historyRoot;
     }
 
-    void clear() {
-        for (int i=0; i<beg.length; i++) {
-            beg[i] = end[i] = REGION_NOTPOS;
-        }
+    CaptureTreeNode setCaptureTree(CaptureTreeNode ctn) {
+        return this.historyRoot = ctn;
     }
+
+    abstract void clear();
 }

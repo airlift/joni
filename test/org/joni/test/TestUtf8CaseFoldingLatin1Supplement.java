@@ -17,10 +17,40 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-package org.joni;
+package org.joni.test;
 
-public interface Warnings {
-    final String INVALID_BACKREFERENCE =            "invalid back reference";
-    final String INVALID_SUBEXP_CALL =              "invalid subexp call";
-    final String INVALID_UNICODE_PROPERTY =         "invalid Unicode Property \\<%n>";
+import org.jcodings.Encoding;
+import org.jcodings.specific.UTF8Encoding;
+import org.joni.Option;
+import org.joni.Syntax;
+
+public class TestUtf8CaseFoldingLatin1Supplement extends Test {
+
+   @Override
+   public int option() {
+      return Option.DEFAULT;
+   }
+
+   @Override
+   public Encoding encoding() {
+      return UTF8Encoding.INSTANCE;
+   }
+
+   @Override
+   public String testEncoding() {
+      return "utf-8";
+   }
+
+   @Override
+   public Syntax syntax() {
+      return Syntax.Java;
+   }
+
+   @Override
+   public void test() throws InterruptedException {
+      // test ignorecase for Latin-1 Supplement
+      x2s("[\\u00e0-\\u00e5]", "\u00c2", 0, 2, Option.IGNORECASE);
+      x2s("[\\u00e2]", "\u00c2", 0, 2, Option.IGNORECASE);
+      x2s("\\u00e2", "\u00c2", 0, 2, Option.IGNORECASE);
+   }
 }

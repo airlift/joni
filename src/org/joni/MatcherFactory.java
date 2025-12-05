@@ -19,13 +19,19 @@
  */
 package org.joni;
 
-public abstract class MatcherFactory {
-    public abstract Matcher create(Regex regex, byte[]bytes, int p, int end);
+abstract class MatcherFactory {
+    abstract Matcher create(Regex regex, Region region, byte[]bytes, int p, int end);
+
+    public Matcher create(Regex regex, Region region, byte[]bytes, int p, int end, long timeout) {
+        Matcher matcher = create(regex, region, bytes, p, end);
+        matcher.setTimeout(timeout);
+        return matcher;
+    }
 
     static final MatcherFactory DEFAULT = new MatcherFactory() {
         @Override
-        public Matcher create(Regex regex, byte[] bytes, int p, int end) {
-            return new ByteCodeMachine(regex, bytes, p, end);
+        Matcher create(Regex regex, Region region, byte[]bytes, int p, int end) {
+            return new ByteCodeMachine(regex, region, bytes, p, end);
         }
     };
 }

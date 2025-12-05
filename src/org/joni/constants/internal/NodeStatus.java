@@ -17,32 +17,23 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-package org.joni.constants;
+package org.joni.constants.internal;
 
-public enum TokenType {
-      EOT,            /* end of token */
-      RAW_BYTE,
-      CHAR,
-      STRING,
-      CODE_POINT,
-      ANYCHAR,
-      CHAR_TYPE,
-      BACKREF,
-      CALL,
-      ANCHOR,
-      OP_REPEAT,
-      INTERVAL,
-      ANYCHAR_ANYTIME,  /* SQL '%' == .* */
-      ALT,
-      SUBEXP_OPEN,
-      SUBEXP_CLOSE,
-      CC_OPEN,
-      QUOTE_OPEN,
-      CHAR_PROPERTY,    /* \p{...}, \P{...} */
-      /* in cc */
-      CC_CLOSE,
-      CC_RANGE,
-      POSIX_BRACKET_OPEN,
-      CC_AND,             /* && */
-      CC_CC_OPEN          /* [ */
+public interface NodeStatus {
+    /* status bits */
+    int NST_MIN_FIXED            = (1<<0);
+    int NST_MAX_FIXED            = (1<<1);
+    int NST_CLEN_FIXED           = (1<<2);
+    int NST_MARK1                = (1<<3);
+    int NST_MARK2                = (1<<4);
+    int NST_MEM_BACKREFED        = (1<<5);
+    int NST_STOP_BT_SIMPLE_REPEAT= (1<<6);
+    int NST_RECURSION            = (1<<7);
+    int NST_CALLED               = (1<<8);
+    int NST_ADDR_FIXED           = (1<<9);
+    int NST_NAMED_GROUP          = (1<<10);
+    int NST_NAME_REF             = (1<<11);
+    int NST_IN_REPEAT            = (1<<12);   /* STK_REPEAT is nested in stack. */
+    int NST_NEST_LEVEL           = (1<<13);
+    int NST_BY_NUMBER            = (1<<14);   /* {n,m} */
 }

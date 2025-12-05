@@ -20,26 +20,26 @@
 package org.joni;
 
 import static org.joni.BitStatus.bsAt;
+import static org.joni.Config.USE_CEC;
 import static org.joni.Option.isFindCondition;
 import static org.joni.Option.isFindLongest;
 import static org.joni.Option.isFindNotEmpty;
 import static org.joni.Option.isNotBol;
 import static org.joni.Option.isNotEol;
-import static org.joni.Option.isPosixRegion;
 
 import org.jcodings.CodeRange;
 import org.jcodings.Encoding;
 import org.jcodings.IntHolder;
-import org.joni.ast.CClassNode;
-import org.joni.constants.OPCode;
-import org.joni.constants.OPSize;
+import org.joni.constants.internal.OPCode;
+import org.joni.constants.internal.OPSize;
 import org.joni.exception.ErrorMessages;
 import org.joni.exception.InternalException;
 
 class ByteCodeMachine extends StackMachine {
-    private static final int INTERRUPT_CHECK_EVERY = 30000;
-    int interruptCheckCounter = 0; // we modulos this to occasionally check for interrupts
-    
+    private static final int MAX_INTERRUPT_CHECK_EVERY = 256 << 7; // 32768
+    int interruptCheckEvery = 256;     // << 1 after each check up to  ^^^
+    volatile boolean interrupted = false;
+
     private int bestLen;          // return value
     private int s = 0;            // current char
 
@@ -47,13 +47,22 @@ class ByteCodeMachine extends StackMachine {
     private int sprev;
     private int sstart;
     private int sbegin;
+    private int pkeep;
 
     private final int[]code;        // byte code
     private int ip;                 // instruction pointer
 
-    ByteCodeMachine(Regex regex, byte[]bytes, int p, int end) {
-        super(regex, bytes, p, end);
+    ByteCodeMachine(Regex regex, Region region, byte[]bytes, int p, int end) {
+        super(regex, region, bytes, p, end);
         this.code = regex.code;
+    }
+
+    @Override
+    public void interrupt() {
+        interrupted = true;
+        // might have no effect on the executing thread but worth a try
+        // we might not succeed interrupting on next loop but will eventually
+        synchronized (this) { interruptCheckEvery = 0; }
     }
 
     protected int stkp; // a temporary
@@ -90,20 +99,20 @@ class ByteCodeMachine extends StackMachine {
 
     private void checkCaptureHistory(Region region) {
         CaptureTreeNode node;
-        if (region.historyRoot == null) {
-            node = region.historyRoot = new CaptureTreeNode();
+        if (region.getCaptureTree() == null) {
+            node = region.setCaptureTree(new CaptureTreeNode());
         } else {
-            node = region.historyRoot;
+            node = region.getCaptureTree();
             node.clear();
         }
 
         // was clear ???
         node.group = 0;
-        node.beg = sstart - str;
+        node.beg = ((pkeep > s) ? s : pkeep) - str;
         node.end = s      - str;
 
         stkp = 0;
-        makeCaptureHistoryTree(region.historyRoot);
+        makeCaptureHistoryTree(region.getCaptureTree());
     }
 
     private byte[]cfbuf;
@@ -145,54 +154,31 @@ class ByteCodeMachine extends StackMachine {
         return true;
     }
 
-    private void debugMatchBegin() {
-        Config.log.println("match_at: " +
-                "str: " + str +
-                ", end: " + end +
-                ", start: " + this.sstart +
-                ", sprev: " + this.sprev);
-        Config.log.println("size: " + (end - str) + ", start offset: " + (this.sstart - str));
-    }
-
-    private void debugMatchLoop() {
-        if (Config.DEBUG_MATCH) {
-            Config.log.printf("%4d", (s - str)).print("> \"");
-            int q, i;
-            for (i=0, q=s; i<7 && q<end && s>=0; i++) {
-                int len = enc.length(bytes, q, end);
-                while (len-- > 0) if (q < end) Config.log.print(new String(new byte[]{bytes[q++]}));
-            }
-            String str = q < end ? "...\"" : "\"";
-            q += str.length();
-            Config.log.print(str);
-            for (i=0; i<20-(q-s);i++) Config.log.print(" ");
-            StringBuilder sb = new StringBuilder();
-            new ByteCodePrinter(regex).compiledByteCodeToString(sb, ip);
-            Config.log.println(sb.toString());
-        }
-    }
-
-    protected final int matchAt(int range, int sstart, int sprev) throws InterruptedException {
-        this.range = range;
-        this.sstart = sstart;
-        this.sprev = sprev;
-
+    @Override
+    protected final int matchAt(int _range, int _sstart, int _sprev, boolean interrupt) throws InterruptedException {
+        range = _range;
+        sstart = _sstart;
+        sprev = _sprev;
         stk = 0;
         ip = 0;
 
         if (Config.DEBUG_MATCH) debugMatchBegin();
-
-        init();
+        stackInit();
 
         bestLen = -1;
-        s = sstart;
-        Thread currentThread = Thread.currentThread();
+        s = _sstart;
+        pkeep = _sstart;
+        return enc.isSingleByte() || (msaOptions & Option.CR_7_BIT) != 0 ? executeSb(interrupt) : execute(interrupt);
+    }
 
-        final int[]code = this.code;
+    private final int execute(final boolean checkThreadInterrupt) throws InterruptedException {
+        final int[] code = this.code;
+        int interruptCheckCounter = 0;
         while (true) {
-            if (interruptCheckCounter++ % INTERRUPT_CHECK_EVERY == 0 && currentThread.isInterrupted()) {
-                currentThread.interrupted();
-                throw new InterruptedException();
+            if (interruptCheckCounter++ >= interruptCheckEvery) {
+                if (timeout != -1) handleTimeout();
+                handleInterrupted(checkThreadInterrupt);
+                interruptCheckCounter = 0;
             }
 
             if (Config.DEBUG_MATCH) debugMatchLoop();
@@ -223,7 +209,6 @@ class ByteCodeMachine extends StackMachine {
                 case OPCode.CCLASS_NOT:                 opCClassNot();             break;
                 case OPCode.CCLASS_MB_NOT:              opCClassMBNot();           break;
                 case OPCode.CCLASS_MIX_NOT:             opCClassMIXNot();          break;
-                case OPCode.CCLASS_NODE:                opCClassNode();            break;
 
                 case OPCode.ANYCHAR:                    opAnyChar();               break;
                 case OPCode.ANYCHAR_ML:                 opAnyCharML();             break;
@@ -231,8 +216,6 @@ class ByteCodeMachine extends StackMachine {
                 case OPCode.ANYCHAR_ML_STAR:            opAnyCharMLStar();         break;
                 case OPCode.ANYCHAR_STAR_PEEK_NEXT:     opAnyCharStarPeekNext();   break;
                 case OPCode.ANYCHAR_ML_STAR_PEEK_NEXT:  opAnyCharMLStarPeekNext(); break;
-                case OPCode.STATE_CHECK_ANYCHAR_STAR:   opStateCheckAnyCharStar(); break;
-                case OPCode.STATE_CHECK_ANYCHAR_ML_STAR:opStateCheckAnyCharMLStar();break;
 
                 case OPCode.WORD:                       opWord();                  break;
                 case OPCode.NOT_WORD:                   opNotWord();               break;
@@ -240,6 +223,13 @@ class ByteCodeMachine extends StackMachine {
                 case OPCode.NOT_WORD_BOUND:             opNotWordBound();          continue;
                 case OPCode.WORD_BEGIN:                 opWordBegin();             continue;
                 case OPCode.WORD_END:                   opWordEnd();               continue;
+
+                case OPCode.ASCII_WORD:                 opAsciiWord();             break;
+                case OPCode.ASCII_NOT_WORD:             opNotAsciiWord();          break;
+                case OPCode.ASCII_WORD_BOUND:           opAsciiWordBound();        break;
+                case OPCode.ASCII_NOT_WORD_BOUND:       opNotAsciiWordBound();     continue;
+                case OPCode.ASCII_WORD_BEGIN:           opAsciiWordBegin();        continue;
+                case OPCode.ASCII_WORD_END:             opAsciiWordEnd();          continue;
 
                 case OPCode.BEGIN_BUF:                  opBeginBuf();              continue;
                 case OPCode.END_BUF:                    opEndBuf();                continue;
@@ -251,7 +241,8 @@ class ByteCodeMachine extends StackMachine {
                 case OPCode.MEMORY_START_PUSH:          opMemoryStartPush();       continue;
                 case OPCode.MEMORY_START:               opMemoryStart();           continue;
                 case OPCode.MEMORY_END_PUSH:            opMemoryEndPush();         continue;
-                case OPCode.MEMORY_END:                 opMemoryEnd();             continue;
+                case OPCode.MEMORY_END:                 opMemoryEnd();             continue; //
+                case OPCode.KEEP:                       opKeep();                  continue;
                 case OPCode.MEMORY_END_PUSH_REC:        opMemoryEndPushRec();      continue;
                 case OPCode.MEMORY_END_REC:             opMemoryEndRec();          continue;
 
@@ -270,11 +261,6 @@ class ByteCodeMachine extends StackMachine {
 
                 case OPCode.JUMP:                       opJump();                  continue;
                 case OPCode.PUSH:                       opPush();                  continue;
-
-                // CEC
-                case OPCode.STATE_CHECK_PUSH:           opStateCheckPush();        continue;
-                case OPCode.STATE_CHECK_PUSH_OR_JUMP:   opStateCheckPushOrJump();  continue;
-                case OPCode.STATE_CHECK:                opStateCheck();            continue;
 
                 case OPCode.POP:                        opPop();                   continue;
                 case OPCode.PUSH_OR_JUMP_EXACT1:        opPushOrJumpExact1();      continue;
@@ -298,46 +284,178 @@ class ByteCodeMachine extends StackMachine {
                 case OPCode.PUSH_LOOK_BEHIND_NOT:       opPushLookBehindNot();     continue;
                 case OPCode.FAIL_LOOK_BEHIND_NOT:       opFailLookBehindNot();     continue;
 
-                // USE_SUBEXP_CALL
+                case OPCode.PUSH_ABSENT_POS:            opPushAbsentPos();         continue;
+                case OPCode.ABSENT:                     opAbsent();                continue;
+                case OPCode.ABSENT_END:                 opAbsentEnd();             continue;
+
                 case OPCode.CALL:                       opCall();                  continue;
                 case OPCode.RETURN:                     opReturn();                continue;
-
-                // single byte implementations
-                case OPCode.CCLASS_SB:                      opCClassSb();                break;
-                case OPCode.CCLASS_NOT_SB:                  opCClassNotSb();             break;
-
-                case OPCode.ANYCHAR_SB:                     opAnyCharSb();               break;
-                case OPCode.ANYCHAR_ML_SB:                  opAnyCharMLSb();             break;
-                case OPCode.ANYCHAR_STAR_SB:                opAnyCharStarSb();           break;
-                case OPCode.ANYCHAR_ML_STAR_SB:             opAnyCharMLStarSb();         break;
-                case OPCode.ANYCHAR_STAR_PEEK_NEXT_SB:      opAnyCharStarPeekNextSb();   break;
-                case OPCode.ANYCHAR_ML_STAR_PEEK_NEXT_SB:   opAnyCharMLStarPeekNextSb(); break;
-                case OPCode.STATE_CHECK_ANYCHAR_STAR_SB:    opStateCheckAnyCharStarSb(); break;
-                case OPCode.STATE_CHECK_ANYCHAR_ML_STAR_SB: opStateCheckAnyCharMLStarSb();break;
-
-                case OPCode.WORD_SB:                        opWordSb();                  break;
-                case OPCode.NOT_WORD_SB:                    opNotWordSb();               break;
-                case OPCode.WORD_BOUND_SB:                  opWordBoundSb();             continue;
-                case OPCode.NOT_WORD_BOUND_SB:              opNotWordBoundSb();          continue;
-                case OPCode.WORD_BEGIN_SB:                  opWordBeginSb();             continue;
-                case OPCode.WORD_END_SB:                    opWordEndSb();               continue;
-
-                case OPCode.LOOK_BEHIND_SB:                 opLookBehindSb();            continue;
-
-                case OPCode.EXACT1_IC_SB:                   opExact1ICSb();              break;
-                case OPCode.EXACTN_IC_SB:                   opExactNICSb();              continue;
-                case OPCode.CONDITION:                      opCondition();               continue;
-
-                case OPCode.FINISH:
-                    return finish();
-
+                case OPCode.CONDITION:                  opCondition();             continue;
+                case OPCode.FINISH:                     return finish();
                 case OPCode.FAIL:                       opFail();                  continue;
 
+                case OPCode.STATE_CHECK_ANYCHAR_STAR:   if (USE_CEC) {opStateCheckAnyCharStar(); break;}
+                case OPCode.STATE_CHECK_ANYCHAR_ML_STAR:if (USE_CEC) {opStateCheckAnyCharMLStar();break;}
+                case OPCode.STATE_CHECK_PUSH:           if (USE_CEC) {opStateCheckPush();        continue;}
+                case OPCode.STATE_CHECK_PUSH_OR_JUMP:   if (USE_CEC) {opStateCheckPushOrJump();  continue;}
+                case OPCode.STATE_CHECK:                if (USE_CEC) {opStateCheck();            continue;}
+
                 default:
-                    throw new InternalException(ErrorMessages.ERR_UNDEFINED_BYTECODE);
+                    throw new InternalException(ErrorMessages.UNDEFINED_BYTECODE);
 
             } // main switch
         } // main while
+    }
+
+    private void handleTimeout() throws InterruptedException {
+        if (System.nanoTime() - startTime > timeout) throw TIMEOUT_EXCEPTION;
+    }
+
+    private final int executeSb(final boolean checkThreadInterrupt) throws InterruptedException {
+        final int[] code = this.code;
+        int interruptCheckCounter = 0;
+        while (true) {
+            if (interruptCheckCounter++ >= interruptCheckEvery) {
+                if (timeout != -1) handleTimeout();
+                handleInterrupted(checkThreadInterrupt);
+                interruptCheckCounter = 0;
+            }
+
+            if (Config.DEBUG_MATCH) debugMatchLoop();
+
+            sbegin = s;
+            switch (code[ip++]) {
+                case OPCode.END:    if (opEnd()) return finish();                  break;
+                case OPCode.EXACT1:                     opExact1();                break;
+                case OPCode.EXACT2:                     opExact2();                continue;
+                case OPCode.EXACT3:                     opExact3();                continue;
+                case OPCode.EXACT4:                     opExact4();                continue;
+                case OPCode.EXACT5:                     opExact5();                continue;
+                case OPCode.EXACTN:                     opExactN();                continue;
+
+                case OPCode.EXACTMB2N1:                 opExactMB2N1();            break;
+                case OPCode.EXACTMB2N2:                 opExactMB2N2();            continue;
+                case OPCode.EXACTMB2N3:                 opExactMB2N3();            continue;
+                case OPCode.EXACTMB2N:                  opExactMB2N();             continue;
+                case OPCode.EXACTMB3N:                  opExactMB3N();             continue;
+                case OPCode.EXACTMBN:                   opExactMBN();              continue;
+
+                case OPCode.EXACT1_IC:                  opExact1IC();              break;
+                case OPCode.EXACTN_IC:                  opExactNIC();              continue;
+
+                case OPCode.CCLASS:                     opCClassSb();              break;
+                case OPCode.CCLASS_MB:                  opCClassMBSb();            break;
+                case OPCode.CCLASS_MIX:                 opCClassMIXSb();           break;
+                case OPCode.CCLASS_NOT:                 opCClassNotSb();           break;
+                case OPCode.CCLASS_MB_NOT:              opCClassMBNotSb();         break;
+                case OPCode.CCLASS_MIX_NOT:             opCClassMIXNotSb();        break;
+
+                case OPCode.ANYCHAR:                    opAnyCharSb();               break;
+                case OPCode.ANYCHAR_ML:                 opAnyCharMLSb();             break;
+                case OPCode.ANYCHAR_STAR:               opAnyCharStarSb();           break;
+                case OPCode.ANYCHAR_ML_STAR:            opAnyCharMLStarSb();         break;
+                case OPCode.ANYCHAR_STAR_PEEK_NEXT:     opAnyCharStarPeekNextSb();   break;
+                case OPCode.ANYCHAR_ML_STAR_PEEK_NEXT:  opAnyCharMLStarPeekNextSb(); break;
+
+                case OPCode.WORD:                       opWordSb();                  break;
+                case OPCode.NOT_WORD:                   opNotWordSb();               break;
+                case OPCode.WORD_BOUND:                 opWordBoundSb();             continue;
+                case OPCode.NOT_WORD_BOUND:             opNotWordBoundSb();          continue;
+                case OPCode.WORD_BEGIN:                 opWordBeginSb();             continue;
+                case OPCode.WORD_END:                   opWordEndSb();               continue;
+
+                case OPCode.ASCII_WORD:                 opAsciiWord();             break;
+                case OPCode.ASCII_NOT_WORD:             opNotAsciiWord();          break;
+                case OPCode.ASCII_WORD_BOUND:           opAsciiWordBound();        break;
+                case OPCode.ASCII_NOT_WORD_BOUND:       opNotAsciiWordBound();     continue;
+                case OPCode.ASCII_WORD_BEGIN:           opAsciiWordBegin();        continue;
+                case OPCode.ASCII_WORD_END:             opAsciiWordEnd();          continue;
+
+                case OPCode.BEGIN_BUF:                  opBeginBuf();              continue;
+                case OPCode.END_BUF:                    opEndBuf();                continue;
+                case OPCode.BEGIN_LINE:                 opBeginLineSb();           continue;
+                case OPCode.END_LINE:                   opEndLineSb();             continue;
+                case OPCode.SEMI_END_BUF:               opSemiEndBuf();            continue;
+                case OPCode.BEGIN_POSITION:             opBeginPosition();         continue;
+
+                case OPCode.MEMORY_START_PUSH:          opMemoryStartPush();       continue;
+                case OPCode.MEMORY_START:               opMemoryStart();           continue;
+                case OPCode.MEMORY_END_PUSH:            opMemoryEndPush();         continue;
+                case OPCode.MEMORY_END:                 opMemoryEnd();             continue;
+                case OPCode.KEEP:                       opKeep();                  continue;
+                case OPCode.MEMORY_END_PUSH_REC:        opMemoryEndPushRec();      continue;
+                case OPCode.MEMORY_END_REC:             opMemoryEndRec();          continue;
+
+                case OPCode.BACKREF1:                   opBackRef1();              continue;
+                case OPCode.BACKREF2:                   opBackRef2();              continue;
+                case OPCode.BACKREFN:                   opBackRefN();              continue;
+                case OPCode.BACKREFN_IC:                opBackRefNIC();            continue;
+                case OPCode.BACKREF_MULTI:              opBackRefMulti();          continue;
+                case OPCode.BACKREF_MULTI_IC:           opBackRefMultiIC();        continue;
+                case OPCode.BACKREF_WITH_LEVEL:         opBackRefAtLevel();        continue;
+
+                case OPCode.NULL_CHECK_START:           opNullCheckStart();        continue;
+                case OPCode.NULL_CHECK_END:             opNullCheckEnd();          continue;
+                case OPCode.NULL_CHECK_END_MEMST:       opNullCheckEndMemST();     continue;
+                case OPCode.NULL_CHECK_END_MEMST_PUSH:  opNullCheckEndMemSTPush(); continue;
+
+                case OPCode.JUMP:                       opJump();                  continue;
+                case OPCode.PUSH:                       opPush();                  continue;
+
+                case OPCode.POP:                        opPop();                   continue;
+                case OPCode.PUSH_OR_JUMP_EXACT1:        opPushOrJumpExact1();      continue;
+                case OPCode.PUSH_IF_PEEK_NEXT:          opPushIfPeekNext();        continue;
+
+                case OPCode.REPEAT:                     opRepeat();                continue;
+                case OPCode.REPEAT_NG:                  opRepeatNG();              continue;
+                case OPCode.REPEAT_INC:                 opRepeatInc();             continue;
+                case OPCode.REPEAT_INC_SG:              opRepeatIncSG();           continue;
+                case OPCode.REPEAT_INC_NG:              opRepeatIncNG();           continue;
+                case OPCode.REPEAT_INC_NG_SG:           opRepeatIncNGSG();         continue;
+
+                case OPCode.PUSH_POS:                   opPushPos();               continue;
+                case OPCode.POP_POS:                    opPopPos();                continue;
+                case OPCode.PUSH_POS_NOT:               opPushPosNot();            continue;
+                case OPCode.FAIL_POS:                   opFailPos();               continue;
+                case OPCode.PUSH_STOP_BT:               opPushStopBT();            continue;
+                case OPCode.POP_STOP_BT:                opPopStopBT();             continue;
+
+                case OPCode.LOOK_BEHIND:                opLookBehindSb();          continue;
+                case OPCode.PUSH_LOOK_BEHIND_NOT:       opPushLookBehindNot();     continue;
+                case OPCode.FAIL_LOOK_BEHIND_NOT:       opFailLookBehindNot();     continue;
+
+                case OPCode.PUSH_ABSENT_POS:            opPushAbsentPos();         continue;
+                case OPCode.ABSENT:                     opAbsent();                continue;
+                case OPCode.ABSENT_END:                 opAbsentEnd();             continue;
+
+                case OPCode.CALL:                       opCall();                  continue;
+                case OPCode.RETURN:                     opReturn();                continue;
+                case OPCode.CONDITION:                  opCondition();             continue;
+                case OPCode.FINISH:                     return finish();
+                case OPCode.FAIL:                       opFail();                  continue;
+
+                case OPCode.EXACT1_IC_SB:               opExact1ICSb();            break;
+                case OPCode.EXACTN_IC_SB:               opExactNICSb();            continue;
+
+                case OPCode.STATE_CHECK_ANYCHAR_STAR:   if (USE_CEC) {opStateCheckAnyCharStarSb(); break;}
+                case OPCode.STATE_CHECK_ANYCHAR_ML_STAR:if (USE_CEC) {opStateCheckAnyCharMLStarSb();break;}
+                case OPCode.STATE_CHECK_PUSH:           if (USE_CEC) {opStateCheckPush();        continue;}
+                case OPCode.STATE_CHECK_PUSH_OR_JUMP:   if (USE_CEC) {opStateCheckPushOrJump();  continue;}
+                case OPCode.STATE_CHECK:                if (USE_CEC) {opStateCheck();            continue;}
+
+                default:
+                    throw new InternalException(ErrorMessages.UNDEFINED_BYTECODE);
+
+            } // main switch
+        } // main while
+    }
+
+    private void handleInterrupted(final boolean checkThreadInterrupt) throws InterruptedException {
+        if (interrupted || (checkThreadInterrupt && Thread.currentThread().isInterrupted())) {
+            Thread.interrupted();
+            throw INTERRUPTED_EXCEPTION;
+        }
+        interruptCheckEvery = Math.min(interruptCheckEvery << 1, MAX_INTERRUPT_CHECK_EVERY);
     }
 
     private boolean opEnd() {
@@ -360,50 +478,32 @@ class ByteCodeMachine extends StackMachine {
             final Region region = msaRegion;
             if (region != null) {
                 // USE_POSIX_REGION_OPTION ... else ...
-                region.beg[0] = msaBegin = sstart - str;
-                region.end[0] = msaEnd   = s      - str;
+                region.setBeg(0, msaBegin = ((pkeep > s) ? s : pkeep) - str);
+                region.setEnd(0, msaEnd   = s      - str);
                 for (int i = 1; i <= regex.numMem; i++) {
-                    // opt!
-                    if (repeatStk[memEndStk + i] != INVALID_INDEX) {
-                        region.beg[i] = bsAt(regex.btMemStart, i) ?
-                                        stack[repeatStk[memStartStk + i]].getMemPStr() - str :
-                                        repeatStk[memStartStk + i] - str;
-
-
-                        region.end[i] = bsAt(regex.btMemEnd, i) ?
-                                        stack[repeatStk[memEndStk + i]].getMemPStr() :
-                                        repeatStk[memEndStk + i] - str;
-
+                    int me = repeatStk[memEndStk + i];
+                    if (me != INVALID_INDEX) {
+                        int ms = repeatStk[memStartStk + i];
+                        region.setBeg(i, (bsAt(regex.btMemStart, i) ? stack[ms].getMemPStr() : ms) - str);
+                        region.setEnd(i, (bsAt(regex.btMemEnd, i) ? stack[me].getMemPStr() : me) - str);
                     } else {
-                        region.beg[i] = region.end[i] = Region.REGION_NOTPOS;
+                        region.setBeg(i, Region.REGION_NOTPOS);
+                        region.setEnd(i, Region.REGION_NOTPOS);
                     }
-
                 }
 
-                if (Config.USE_CAPTURE_HISTORY) {
-                    if (regex.captureHistory != 0) checkCaptureHistory(region);
-                }
+                if (Config.USE_CAPTURE_HISTORY && regex.captureHistory != 0) checkCaptureHistory(region);
             } else {
-                msaBegin = sstart - str;
+                msaBegin = ((pkeep > s) ? s : pkeep) - str;
                 msaEnd   = s      - str;
             }
         } else {
             Region region = msaRegion;
-            if (Config.USE_POSIX_API_REGION_OPTION) {
-                if (!isPosixRegion(regex.options)) {
-                    if (region != null) {
-                        region.clear();
-                    } else {
-                        msaBegin = msaEnd = 0;
-                    }
-                }
+            if (region != null) {
+                region.clear();
             } else {
-                if (region != null) {
-                    region.clear();
-                } else {
-                    msaBegin = msaEnd = 0;
-                }
-            } // USE_POSIX_REGION_OPTION
+                msaBegin = msaEnd = 0;
+            }
         }
         // end_best_len:
         /* default behavior: return first-matching result. */
@@ -425,58 +525,48 @@ class ByteCodeMachine extends StackMachine {
     }
 
     private void opExact1() {
-        if (s >= range || code[ip] != bytes[s++]) {opFail(); return;}
-        //if (s > range) {opFail(); return;}
-        ip++;
-        sprev = sbegin; // break;
+        if (s >= range || code[ip] != bytes[s]) {
+            opFail();
+        } else {
+            ip++; s++;
+            sprev = sbegin; // break;
+        }
     }
 
     private void opExact2() {
-        if (s + 2 > range) {opFail(); return;}
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        sprev = s;
-        ip++; s++;
+        if (s + 2 > range || code[ip] != bytes[s] || code[++ip] != bytes[++s] ) {
+            opFail();
+        } else {
+            sprev = s;
+            ip++; s++;
+        }
     }
 
     private void opExact3() {
-        if (s + 3 > range) {opFail(); return;}
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        sprev = s;
-        ip++; s++;
+        if (s + 3 > range || code[ip] != bytes[s] || code[++ip] != bytes[++s] || code[++ip] != bytes[++s]) {
+            opFail();
+        } else {
+            sprev = s;
+            ip++; s++;
+        }
     }
 
     private void opExact4() {
-        if (s + 4 > range) {opFail(); return;}
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        sprev = s;
-        ip++; s++;
+        if (s + 4 > range || code[ip] != bytes[s] || code[++ip] != bytes[++s] || code[++ip] != bytes[++s] || code[++ip] != bytes[++s]) {
+            opFail();
+        } else {
+            sprev = s;
+            ip++; s++;
+        }
     }
 
     private void opExact5() {
-        if (s + 5 > range) {opFail(); return;}
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        sprev = s;
-        ip++; s++;
+        if (s + 5 > range || code[ip] != bytes[s] || code[++ip] != bytes[++s] || code[++ip] != bytes[++s] || code[++ip] != bytes[++s] || code[++ip] != bytes[++s]) {
+            opFail();
+        } else {
+            sprev = s;
+            ip++; s++;
+        }
     }
 
     private void opExactN() {
@@ -496,41 +586,27 @@ class ByteCodeMachine extends StackMachine {
     }
 
     private void opExactMB2N1() {
-        if (s + 2 > range) {opFail(); return;}
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        sprev = sbegin; // break;
+        if (s + 2 > range || code[ip] != bytes[s] || code[++ip] != bytes[++s]) {
+            opFail();
+        } else {
+            ip++; s++;
+            sprev = sbegin; // break;
+        }
     }
 
     private void opExactMB2N2() {
-        if (s + 4 > range) {opFail(); return;}
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
+        if (s + 4 > range || code[ip] != bytes[s] || code[++ip] != bytes[++s]) {opFail(); return;}
         ip++; s++;
         sprev = s;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
+        if (code[ip] != bytes[s] || code[++ip] != bytes[++s]) {opFail(); return;}
         ip++; s++;
    }
 
     private void opExactMB2N3() {
-        if (s + 6 > range) {opFail(); return;}
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
+        if (s + 6 > range || code[ip] != bytes[s] || code[++ip] != bytes[++s] || code[++ip] != bytes[++s] || code[++ip] != bytes[++s]) {opFail(); return;}
         ip++; s++;
         sprev = s;
-        if (code[ip] != bytes[s]) {opFail(); return;}
-        ip++; s++;
-        if (code[ip] != bytes[s]) {opFail(); return;}
+        if (code[ip] != bytes[s] || code[++ip] != bytes[++s]) {opFail(); return;}
         ip++; s++;
     }
 
@@ -543,16 +619,12 @@ class ByteCodeMachine extends StackMachine {
             int ps = code[ip++];
 
             while(tlen-- > 0) {
-                if (bs[ps] != bytes[s]) {opFail(); return;}
-                ps++; s++;
-                if (bs[ps] != bytes[s]) {opFail(); return;}
+                if (bs[ps] != bytes[s] || bs[++ps] != bytes[++s]) {opFail(); return;}
                 ps++; s++;
             }
         } else {
             while(tlen-- > 0) {
-                if (code[ip] != bytes[s]) {opFail(); return;}
-                ip++; s++;
-                if (code[ip] != bytes[s]) {opFail(); return;}
+                if (code[ip] != bytes[s] || code[++ip] != bytes[++s]) {opFail(); return;}
                 ip++; s++;
             }
         }
@@ -568,20 +640,12 @@ class ByteCodeMachine extends StackMachine {
             int ps = code[ip++];
 
             while (tlen-- > 0) {
-                if (bs[ps] != bytes[s]) {opFail(); return;}
-                ps++; s++;
-                if (bs[ps] != bytes[s]) {opFail(); return;}
-                ps++; s++;
-                if (bs[ps] != bytes[s]) {opFail(); return;}
+                if (bs[ps] != bytes[s] || bs[++ps] != bytes[++s] || bs[++ps] != bytes[++s]) {opFail(); return;}
                 ps++; s++;
             }
         } else {
             while (tlen-- > 0) {
-                if (code[ip] != bytes[s]) {opFail(); return;}
-                ip++; s++;
-                if (code[ip] != bytes[s]) {opFail(); return;}
-                ip++; s++;
-                if (code[ip] != bytes[s]) {opFail(); return;}
+                if (code[ip] != bytes[s] || code[++ip] != bytes[++s] || code[++ip] != bytes[++s]) {opFail(); return;}
                 ip++; s++;
             }
         }
@@ -688,16 +752,13 @@ class ByteCodeMachine extends StackMachine {
     private void opExactNICSb() {
         int tlen = code[ip++];
         if (s + tlen > range) {opFail(); return;}
+        byte[]toLowerTable = enc.toLowerCaseTable();
 
         if (Config.USE_STRING_TEMPLATES) {
             byte[]bs = regex.templates[code[ip++]];
             int ps = code[ip++];
-            byte[]toLowerTable = enc.toLowerCaseTable();
-
             while (tlen-- > 0) if (bs[ps++] != toLowerTable[bytes[s++] & 0xff]) {opFail(); return;}
         } else {
-            byte[]toLowerTable = enc.toLowerCaseTable();
-
             while (tlen-- > 0) if (code[ip++] != toLowerTable[bytes[s++] & 0xff]) {opFail(); return;}
         }
         sprev = s - 1;
@@ -751,6 +812,10 @@ class ByteCodeMachine extends StackMachine {
         sprev = sbegin; // break;
     }
 
+    private void opCClassMBSb() {
+        opFail();
+    }
+
     private void opCClassMIX() {
         if (s >= range) {opFail(); return;}
         if (enc.isMbcHead(bytes, s, end)) {
@@ -763,6 +828,15 @@ class ByteCodeMachine extends StackMachine {
             ip += tlen;
             s++;
         }
+        sprev = sbegin; // break;
+    }
+
+    private void opCClassMIXSb() {
+        if (s >= range || !isInBitSet()) {opFail(); return;}
+        ip += BitSet.BITSET_SIZE;
+        int tlen = code[ip++];
+        ip += tlen;
+        s++;
         sprev = sbegin; // break;
     }
 
@@ -814,6 +888,14 @@ class ByteCodeMachine extends StackMachine {
         sprev = sbegin; // break;
     }
 
+    private void opCClassMBNotSb() {
+        if (s >= range) {opFail(); return;}
+        s++;
+        int tlen = code[ip++];
+        ip += tlen;
+        sprev = sbegin; // break;
+    }
+
     private void opCClassMIXNot() {
         if (s >= range) {opFail(); return;}
         if (enc.isMbcHead(bytes, s, end)) {
@@ -829,30 +911,24 @@ class ByteCodeMachine extends StackMachine {
         sprev = sbegin; // break;
     }
 
-    private void opCClassNode() {
-        if (s >= range) {opFail(); return;}
-        CClassNode cc = (CClassNode)regex.operands[code[ip++]];
-        int mbLen = enc.length(bytes, s, end);
-        int ss = s;
-        s += mbLen;
-        if (s > range) {opFail(); return;}
-        int c = enc.mbcToCode(bytes, ss, s);
-        if (!cc.isCodeInCCLength(mbLen, c)) {opFail(); return;}
+    private void opCClassMIXNotSb() {
+        if (s >= range || isInBitSet()) {opFail(); return;}
+        ip += BitSet.BITSET_SIZE;
+        s++;
+        int tlen = code[ip++];
+        ip += tlen;
         sprev = sbegin; // break;
     }
 
     private void opAnyChar() {
-        if (s >= range) {opFail(); return;}
-        int n = enc.length(bytes, s, end);
-        if (s + n > range) {opFail(); return;}
-        if (enc.isNewLine(bytes, s, end)) {opFail(); return;}
+        final int n;
+        if (s >= range || s + (n = enc.length(bytes, s, end)) > range || enc.isNewLine(bytes, s, end)) {opFail(); return;}
         s += n;
         sprev = sbegin; // break;
     }
 
     private void opAnyCharSb() {
-        if (s >= range) {opFail(); return;}
-        if (bytes[s] == Encoding.NEW_LINE) {opFail(); return;}
+        if (s >= range || bytes[s] == Encoding.NEW_LINE) {opFail(); return;}
         s++;
         sprev = sbegin; // break;
     }
@@ -874,46 +950,42 @@ class ByteCodeMachine extends StackMachine {
     private void opAnyCharStar() {
         final byte[]bytes = this.bytes;
         while (s < range) {
-            pushAlt(ip, s, sprev);
+            pushAlt(ip, s, sprev, pkeep);
             int n = enc.length(bytes, s, end);
             if (s + n > range) {opFail(); return;}
             if (enc.isNewLine(bytes, s, end)) {opFail(); return;}
             sprev = s;
             s += n;
         }
-        sprev = sbegin; // break;
     }
 
     private void opAnyCharStarSb() {
         final byte[]bytes = this.bytes;
         while (s < range) {
-            pushAlt(ip, s, sprev);
+            pushAlt(ip, s, sprev, pkeep);
             if (bytes[s] == Encoding.NEW_LINE) {opFail(); return;}
             sprev = s;
             s++;
         }
-        sprev = sbegin; // break;
     }
 
     private void opAnyCharMLStar() {
         final byte[]bytes = this.bytes;
         while (s < range) {
-            pushAlt(ip, s, sprev);
+            pushAlt(ip, s, sprev, pkeep);
             int n = enc.length(bytes, s, end);
             if (s + n > range) {opFail(); return;}
             sprev = s;
             s += n;
         }
-        sprev = sbegin; // break;
     }
 
     private void opAnyCharMLStarSb() {
         while (s < range) {
-            pushAlt(ip, s, sprev);
+            pushAlt(ip, s, sprev, pkeep);
             sprev = s;
             s++;
         }
-        sprev = sbegin; // break;
     }
 
     private void opAnyCharStarPeekNext() {
@@ -921,7 +993,7 @@ class ByteCodeMachine extends StackMachine {
         final byte[]bytes = this.bytes;
 
         while (s < range) {
-            if (c == bytes[s]) pushAlt(ip + 1, s, sprev);
+            if (c == bytes[s]) pushAlt(ip + 1, s, sprev, pkeep);
             int n = enc.length(bytes, s, end);
             if (s + n > range || enc.isNewLine(bytes, s, end)) {opFail(); return;}
             sprev = s;
@@ -937,7 +1009,7 @@ class ByteCodeMachine extends StackMachine {
 
         while (s < range) {
             byte b = bytes[s];
-            if (c == b) pushAlt(ip + 1, s, sprev);
+            if (c == b) pushAlt(ip + 1, s, sprev, pkeep);
             if (b == Encoding.NEW_LINE) {opFail(); return;}
             sprev = s;
             s++;
@@ -951,7 +1023,7 @@ class ByteCodeMachine extends StackMachine {
         final byte[]bytes = this.bytes;
 
         while (s < range) {
-            if (c == bytes[s]) pushAlt(ip + 1, s, sprev);
+            if (c == bytes[s]) pushAlt(ip + 1, s, sprev, pkeep);
             int n = enc.length(bytes, s, end);
             if (s + n > range) {opFail(); return;}
             sprev = s;
@@ -966,7 +1038,7 @@ class ByteCodeMachine extends StackMachine {
         final byte[]bytes = this.bytes;
 
         while (s < range) {
-            if (c == bytes[s]) pushAlt(ip + 1, s, sprev);
+            if (c == bytes[s]) pushAlt(ip + 1, s, sprev, pkeep);
             sprev = s;
             s++;
         }
@@ -981,7 +1053,7 @@ class ByteCodeMachine extends StackMachine {
 
         while (s < range) {
             if (stateCheckVal(s, mem)) {opFail(); return;}
-            pushAltWithStateCheck(ip, s, sprev, mem);
+            pushAltWithStateCheck(ip, s, sprev, mem, pkeep);
             int n = enc.length(bytes, s, end);
             if (s + n > range || enc.isNewLine(bytes, s, end)) {opFail(); return;}
             sprev = s;
@@ -996,7 +1068,7 @@ class ByteCodeMachine extends StackMachine {
 
         while (s < range) {
             if (stateCheckVal(s, mem)) {opFail(); return;}
-            pushAltWithStateCheck(ip, s, sprev, mem);
+            pushAltWithStateCheck(ip, s, sprev, mem, pkeep);
             if (bytes[s] == Encoding.NEW_LINE) {opFail(); return;}
             sprev = s;
             s++;
@@ -1011,7 +1083,7 @@ class ByteCodeMachine extends StackMachine {
         final byte[]bytes = this.bytes;
         while (s < range) {
             if (stateCheckVal(s, mem)) {opFail(); return;}
-            pushAltWithStateCheck(ip, s, sprev, mem);
+            pushAltWithStateCheck(ip, s, sprev, mem, pkeep);
             int n = enc.length(bytes, s, end);
             if (s + n > range) {opFail(); return;}
             sprev = s;
@@ -1025,7 +1097,7 @@ class ByteCodeMachine extends StackMachine {
 
         while (s < range) {
             if (stateCheckVal(s, mem)) {opFail(); return;}
-            pushAltWithStateCheck(ip, s, sprev, mem);
+            pushAltWithStateCheck(ip, s, sprev, mem, pkeep);
             sprev = s;
             s++;
         }
@@ -1044,6 +1116,12 @@ class ByteCodeMachine extends StackMachine {
         sprev = sbegin; // break;
     }
 
+    private void opAsciiWord() {
+        if (s >= range || !isMbcAsciiWord(enc, bytes, s, end)) {opFail(); return;}
+        s += enc.length(bytes, s, end);
+        sprev = sbegin; // break;
+    }
+
     private void opNotWord() {
         if (s >= range || enc.isMbcWord(bytes, s, end)) {opFail(); return;}
         s += enc.length(bytes, s, end);
@@ -1053,6 +1131,12 @@ class ByteCodeMachine extends StackMachine {
     private void opNotWordSb() {
         if (s >= range || enc.isWord(bytes[s] & 0xff)) {opFail(); return;}
         s++;
+        sprev = sbegin; // break;
+    }
+
+    private void opNotAsciiWord() {
+        if (s >= range || isMbcAsciiWord(enc, bytes, s, end)) {opFail(); return;}
+        s += enc.length(bytes, s, end);
         sprev = sbegin; // break;
     }
 
@@ -1076,6 +1160,16 @@ class ByteCodeMachine extends StackMachine {
         }
     }
 
+    private void opAsciiWordBound() {
+        if (s == str) {
+            if (s >= range || !isMbcAsciiWord(enc, bytes, s, end)) {opFail(); return;}
+        } else if (s == end) {
+            if (sprev >= end || !isMbcAsciiWord(enc, bytes, sprev, end)) {opFail(); return;}
+        } else {
+            if (isMbcAsciiWord(enc, bytes, s, end) == isMbcAsciiWord(enc, bytes, sprev, end)) {opFail(); return;}
+        }
+    }
+
     private void opNotWordBound() {
         if (s == str) {
             if (s < range && enc.isMbcWord(bytes, s, end)) {opFail(); return;}
@@ -1096,6 +1190,16 @@ class ByteCodeMachine extends StackMachine {
         }
     }
 
+    private void opNotAsciiWordBound() {
+        if (s == str) {
+            if (s < range && isMbcAsciiWord(enc, bytes, s, end)) {opFail(); return;}
+        } else if (s == end) {
+            if (sprev < end && isMbcAsciiWord(enc, bytes, sprev, end)) {opFail(); return;}
+        } else {
+            if (isMbcAsciiWord(enc, bytes, s, end) != isMbcAsciiWord(enc, bytes, sprev, end)) {opFail(); return;}
+        }
+    }
+
     private void opWordBegin() {
         if (s < range && enc.isMbcWord(bytes, s, end)) {
             if (s == str || !enc.isMbcWord(bytes, sprev, end)) return;
@@ -1110,6 +1214,13 @@ class ByteCodeMachine extends StackMachine {
         opFail();
     }
 
+    private void opAsciiWordBegin() {
+        if (s < range && isMbcAsciiWord(enc, bytes, s, end)) {
+            if (s == str || !isMbcAsciiWord(enc, bytes, sprev, end)) return;
+        }
+        opFail();
+    }
+
     private void opWordEnd() {
         if (s != str && enc.isMbcWord(bytes, sprev, end)) {
             if (s == end || !enc.isMbcWord(bytes, s, end)) return;
@@ -1120,6 +1231,13 @@ class ByteCodeMachine extends StackMachine {
     private void opWordEndSb() {
         if (s != str && enc.isWord(bytes[sprev] & 0xff)) {
             if (s == end || !enc.isWord(bytes[s] & 0xff)) return;
+        }
+        opFail();
+    }
+
+    private void opAsciiWordEnd() {
+        if (s != str && isMbcAsciiWord(enc, bytes, sprev, end)) {
+            if (s == end || !isMbcAsciiWord(enc, bytes, s, end)) return;
         }
         opFail();
     }
@@ -1142,6 +1260,16 @@ class ByteCodeMachine extends StackMachine {
         opFail();
     }
 
+    private void opBeginLineSb() {
+        if (s == str) {
+            if (isNotBol(msaOptions)) opFail();
+            return;
+        } else if (bytes[sprev] == Encoding.NEW_LINE && s != end) {
+            return;
+        }
+        opFail();
+    }
+
     private void opEndLine()  {
         if (s == end) {
             if (Config.USE_NEWLINE_AT_END_OF_STRING_HAS_EMPTY_LINE) {
@@ -1154,6 +1282,23 @@ class ByteCodeMachine extends StackMachine {
                 return;
             }
         } else if (enc.isNewLine(bytes, s, end) || (Config.USE_CRNL_AS_LINE_TERMINATOR && enc.isMbcCrnl(bytes, s, end))) {
+            return;
+        }
+        opFail();
+    }
+
+    private void opEndLineSb()  {
+        if (s == end) {
+            if (Config.USE_NEWLINE_AT_END_OF_STRING_HAS_EMPTY_LINE) {
+                if (str == end || !(sprev < end && bytes[sprev] == Encoding.NEW_LINE)) {
+                    if (isNotEol(msaOptions)) opFail();
+                }
+                return;
+            } else {
+                if (isNotEol(msaOptions)) opFail();
+                return;
+            }
+        } else if (bytes[s] == Encoding.NEW_LINE || (Config.USE_CRNL_AS_LINE_TERMINATOR && enc.isMbcCrnl(bytes, s, end))) {
             return;
         }
         opFail();
@@ -1181,7 +1326,7 @@ class ByteCodeMachine extends StackMachine {
     }
 
     private void opBeginPosition() {
-        if (s != msaStart) opFail();
+        if (s != msaGpos) opFail();
     }
 
     private void opMemoryStartPush() {
@@ -1192,6 +1337,7 @@ class ByteCodeMachine extends StackMachine {
     private void opMemoryStart() {
         int mem = code[ip++];
         repeatStk[memStartStk + mem] = s;
+        repeatStk[memEndStk + mem] = -1;
     }
 
     private void opMemoryEndPush() {
@@ -1202,6 +1348,10 @@ class ByteCodeMachine extends StackMachine {
     private void opMemoryEnd() {
         int mem = code[ip++];
         repeatStk[memEndStk + mem] = s;
+    }
+
+    private void opKeep() {
+        pkeep = s;
     }
 
     private void opMemoryEndPushRec() {
@@ -1215,13 +1365,7 @@ class ByteCodeMachine extends StackMachine {
         int mem = code[ip++];
         repeatStk[memEndStk + mem] = s;
         int stkp = getMemStart(mem);
-
-        if (BitStatus.bsAt(regex.btMemStart, mem)) {
-            repeatStk[memStartStk + mem] = stkp;
-        } else {
-            repeatStk[memStartStk + mem] = stack[stkp].getMemPStr();
-        }
-
+        repeatStk[memStartStk + mem] = bsAt(regex.btMemStart, mem) ? stkp : stack[stkp].getMemPStr();
         pushMemEndMark(mem);
     }
 
@@ -1230,32 +1374,27 @@ class ByteCodeMachine extends StackMachine {
     }
 
     private int backrefStart(int mem) {
-        return bsAt(regex.btMemStart, mem) ? stack[repeatStk[memStartStk + mem]].getMemPStr() : repeatStk[memStartStk + mem];
+        int ms = repeatStk[memStartStk + mem];
+        return bsAt(regex.btMemStart, mem) ? stack[ms].getMemPStr() : ms;
     }
 
     private int backrefEnd(int mem) {
-        return bsAt(regex.btMemEnd, mem) ? stack[repeatStk[memEndStk + mem]].getMemPStr() : repeatStk[memEndStk + mem];
+        int me = repeatStk[memEndStk + mem];
+        return bsAt(regex.btMemEnd, mem) ? stack[me].getMemPStr() : me;
     }
 
     private void backref(int mem) {
-        /* if you want to remove following line,
-        you should check in parse and compile time. (numMem) */
         if (mem > regex.numMem || backrefInvalid(mem)) {opFail(); return;}
-
         int pstart = backrefStart(mem);
         int pend = backrefEnd(mem);
-
         int n = pend - pstart;
         if (s + n > range) {opFail(); return;}
         sprev = s;
 
-        // STRING_CMP
-        while(n-- > 0) if (bytes[pstart++] != bytes[s++]) {opFail(); return;}
+        while (n-- > 0) if (bytes[pstart++] != bytes[s++]) {opFail(); return;}
 
-        int len;
-
-        // beyond string check
-        if (sprev < range) {
+        if (sprev < range) { // beyond string check
+            int len;
             while (sprev + (len = enc.length(bytes, sprev, end)) < s) sprev += len;
         }
     }
@@ -1274,13 +1413,9 @@ class ByteCodeMachine extends StackMachine {
 
     private void opBackRefNIC() {
         int mem = code[ip++];
-        /* if you want to remove following line,
-        you should check in parse and compile time. (numMem) */
         if (mem > regex.numMem || backrefInvalid(mem)) {opFail(); return;}
-
         int pstart = backrefStart(mem);
         int pend = backrefEnd(mem);
-
         int n = pend - pstart;
         if (s + n > range) {opFail(); return;}
         sprev = s;
@@ -1289,9 +1424,10 @@ class ByteCodeMachine extends StackMachine {
         if (!stringCmpIC(regex.caseFoldFlag, pstart, this, n, end)) {opFail(); return;}
         s = value;
 
-        int len;
-        // if (sprev < bytes.length)
-        while (sprev + (len = enc.length(bytes, sprev, end)) < s) sprev += len;
+        if (sprev < range) {
+            int len;
+            while (sprev + (len = enc.length(bytes, sprev, end)) < s) sprev += len;
+        }
     }
 
     private void opBackRefMulti() {
@@ -1306,7 +1442,7 @@ class ByteCodeMachine extends StackMachine {
             int pend = backrefEnd(mem);
 
             int n = pend - pstart;
-            if (s + n > range) {opFail(); return;}
+            if (s + n > range) continue;
 
             sprev = s;
             int swork = s;
@@ -1342,7 +1478,7 @@ class ByteCodeMachine extends StackMachine {
             int pend = backrefEnd(mem);
 
             int n = pend - pstart;
-            if (s + n > range) {opFail(); return;}
+            if (s + n > range) continue;
 
             sprev = s;
 
@@ -1351,8 +1487,9 @@ class ByteCodeMachine extends StackMachine {
             s = value;
 
             int len;
-            // if (sprev < bytes.length)
-            while (sprev + (len = enc.length(bytes, sprev, end)) < s) sprev += len;
+            if (sprev < range) {
+                while (sprev + (len = enc.length(bytes, sprev, end)) < s) sprev += len;
+            }
 
             ip += tlen - i  - 1; // * SIZE_MEMNUM (1)
             break;  /* success */
@@ -1424,7 +1561,9 @@ class ByteCodeMachine extends StackMachine {
         sprev = s;
         if (backrefMatchAtNestedLevel(ic != 0, regex.caseFoldFlag, level, tlen, ip)) { // (s) and (end) implicit
             int len;
-            while (sprev + (len = enc.length(bytes, sprev, end)) < s) sprev += len;
+            if (sprev < range) {
+                while (sprev + (len = enc.length(bytes, sprev, end)) < s) sprev += len;
+            }
             ip += tlen; // * SIZE_MEMNUM
         } else {
             {opFail(); return;}
@@ -1432,12 +1571,14 @@ class ByteCodeMachine extends StackMachine {
     }
 
     /* no need: IS_DYNAMIC_OPTION() == 0 */
+    @SuppressWarnings("unused")
     private void opSetOptionPush() {
         // option = code[ip++]; // final for now
-        pushAlt(ip, s, sprev);
+        pushAlt(ip, s, sprev, pkeep);
         ip += OPSize.SET_OPTION + OPSize.FAIL;
     }
 
+    @SuppressWarnings("unused")
     private void opSetOption() {
         // option = code[ip++]; // final for now
     }
@@ -1462,7 +1603,7 @@ class ByteCodeMachine extends StackMachine {
             ip++;        // p += SIZE_MEMNUM;
             break;
         default:
-            throw new InternalException(ErrorMessages.ERR_UNEXPECTED_BYTECODE);
+            throw new InternalException(ErrorMessages.UNEXPECTED_BYTECODE);
         } // switch
     }
 
@@ -1523,7 +1664,7 @@ class ByteCodeMachine extends StackMachine {
 
     private void opPush() {
         int addr = code[ip++];
-        pushAlt(ip + addr, s, sprev);
+        pushAlt(ip + addr, s, sprev, pkeep);
     }
 
     // CEC
@@ -1531,7 +1672,7 @@ class ByteCodeMachine extends StackMachine {
         int mem = code[ip++];
         if (stateCheckVal(s, mem)) {opFail(); return;}
         int addr = code[ip++];
-        pushAltWithStateCheck(ip + addr, s, sprev, mem);
+        pushAltWithStateCheck(ip + addr, s, sprev, mem, pkeep);
     }
 
     // CEC
@@ -1542,7 +1683,7 @@ class ByteCodeMachine extends StackMachine {
         if (stateCheckVal(s, mem)) {
             ip += addr;
         } else {
-            pushAltWithStateCheck(ip + addr, s, sprev, mem);
+            pushAltWithStateCheck(ip + addr, s, sprev, mem, pkeep);
         }
     }
 
@@ -1562,7 +1703,7 @@ class ByteCodeMachine extends StackMachine {
         // beyond string check
         if (s < range && code[ip] == bytes[s]) {
             ip++;
-            pushAlt(ip + addr, s, sprev);
+            pushAlt(ip + addr, s, sprev, pkeep);
             return;
         }
         ip += addr + 1;
@@ -1573,7 +1714,7 @@ class ByteCodeMachine extends StackMachine {
         // beyond string check
         if (s < range && code[ip] == bytes[s]) {
             ip++;
-            pushAlt(ip + addr, s, sprev);
+            pushAlt(ip + addr, s, sprev, pkeep);
             return;
         }
         ip++;
@@ -1588,7 +1729,7 @@ class ByteCodeMachine extends StackMachine {
         pushRepeat(mem, ip);
 
         if (regex.repeatRangeLo[mem] == 0) { // lower
-            pushAlt(ip + addr, s, sprev);
+            pushAlt(ip + addr, s, sprev, pkeep);
         }
     }
 
@@ -1601,7 +1742,7 @@ class ByteCodeMachine extends StackMachine {
         pushRepeat(mem, ip);
 
         if (regex.repeatRangeLo[mem] == 0) {
-            pushAlt(ip, s, sprev);
+            pushAlt(ip, s, sprev, pkeep);
             ip += addr;
         }
     }
@@ -1614,7 +1755,7 @@ class ByteCodeMachine extends StackMachine {
         if (e.getRepeatCount() >= regex.repeatRangeHi[mem]) {
             /* end of repeat. Nothing to do. */
         } else if (e.getRepeatCount() >= regex.repeatRangeLo[mem]) {
-            pushAlt(ip, s, sprev);
+            pushAlt(ip, s, sprev, pkeep);
             ip = e.getRepeatPCode(); /* Don't use stkp after PUSH. */
         } else {
             ip = e.getRepeatPCode();
@@ -1643,7 +1784,7 @@ class ByteCodeMachine extends StackMachine {
             if (e.getRepeatCount() >= regex.repeatRangeLo[mem]) {
                 int pcode = e.getRepeatPCode();
                 pushRepeatInc(si);
-                pushAlt(pcode, s, sprev);
+                pushAlt(pcode, s, sprev, pkeep);
             } else {
                 ip = e.getRepeatPCode();
                 pushRepeatInc(si);
@@ -1666,7 +1807,7 @@ class ByteCodeMachine extends StackMachine {
     }
 
     private void opPushPos() {
-        pushPos(s, sprev);
+        pushPos(s, sprev, pkeep);
     }
 
     private void opPopPos() {
@@ -1677,7 +1818,7 @@ class ByteCodeMachine extends StackMachine {
 
     private void opPushPosNot() {
         int addr = code[ip++];
-        pushPosNot(ip + addr, s, sprev);
+        pushPosNot(ip + addr, s, sprev, pkeep);
     }
 
     private void opFailPos() {
@@ -1717,7 +1858,7 @@ class ByteCodeMachine extends StackMachine {
             ip += addr;
             // return FAIL;
         } else {
-            pushLookBehindNot(ip + addr, s, sprev);
+            pushLookBehindNot(ip + addr, s, sprev, pkeep);
             s = q;
             sprev = enc.prevCharHead(bytes, str, s, end);
         }
@@ -1726,6 +1867,50 @@ class ByteCodeMachine extends StackMachine {
     private void opFailLookBehindNot() {
         popTilLookBehindNot();
         opFail();
+    }
+
+    private void opPushAbsentPos() {
+        pushAbsentPos(s, range);
+    }
+
+    private void opAbsent() {
+        int aend = range; // use end for USE_MATCH_RANGE_MUST_BE_INSIDE_OF_SPECIFIED_RANGE
+        int selfip = ip - 1;
+        StackEntry e = stack[--stk];
+        int absent = e.getAbsentStr();
+        range = e.getAbsentEndStr();
+        int addr = code[ip++];
+
+        if (Config.DEBUG_MATCH) System.out.println("ABSENT: s:" + s + " end:" + end + " absent:" + absent + " aend:" + aend);
+
+        if (absent > aend && s > absent) {
+            pop();
+            opFail();
+            return;
+        } else if (s >= aend && s > absent) {
+            if (s > aend || s > end) {
+                opFail();
+                return;
+            }
+            ip += addr;
+        } else {
+
+            pushAlt(ip + addr, s, sprev, pkeep);
+            int n = (s >= end) ? 1 : enc.length(bytes, s, end);
+            pushAbsentPos(absent, range);
+            pushAlt(selfip, s + n, s, pkeep);
+            pushAbsent();
+            range = aend;
+        }
+    }
+
+    private void opAbsentEnd() {
+        if (sprev < range) range = sprev;
+        if (Config.DEBUG_MATCH) System.out.println("ABSENT_END: end:" + range);
+        popTilAbsent();
+        opFail();
+        return;
+        // sprev = sbegin; // break;
     }
 
     private void opCall() {
@@ -1750,9 +1935,10 @@ class ByteCodeMachine extends StackMachine {
         ip    = e.getStatePCode();
         s     = e.getStatePStr();
         sprev = e.getStatePStrPrev();
+        pkeep = e.getPKeep();
 
-        if (Config.USE_COMBINATION_EXPLOSION_CHECK) {
-            if (e.getStateCheck() != 0) {
+        if (USE_CEC) {
+            if (((SCStackEntry)e).getStateCheck() != 0) {
                 e.type = STATE_CHECK_MARK;
                 stk++;
             }
@@ -1761,5 +1947,31 @@ class ByteCodeMachine extends StackMachine {
 
     private int finish() {
         return bestLen;
+    }
+
+    private void debugMatchBegin() {
+        Config.log.println("match_at: " + "str: " + str + ", end: " + end + ", start: " + sstart + ", sprev: " + sprev);
+        Config.log.println("size: " + (end - str) + ", start offset: " + (sstart - str));
+    }
+
+    private void debugMatchLoop() {
+        Config.log.printf("%4d", (s - str)).print("> \"");
+        int q, i;
+        for (i = 0, q = s; i < 7 && q < end && s >= 0; i++) {
+            int len = enc.length(bytes, q, end);
+            while (len-- > 0) {
+                if (q < end) {
+                    Config.log.print(new String(bytes, q++, 1));
+                }
+            }
+        }
+        String str = q < end ? "...\"" : "\"";
+        q += str.length();
+        Config.log.print(str);
+        for (i = 0; i < 20 - (q - s); i++)
+            Config.log.print(" ");
+        StringBuilder sb = new StringBuilder();
+        new ByteCodePrinter(regex).compiledByteCodeToString(sb, ip);
+        Config.log.println(sb.toString());
     }
 }

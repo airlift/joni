@@ -19,32 +19,33 @@
  */
 package org.joni.test;
 
+import org.jcodings.Encoding;
+import org.jcodings.specific.ASCIIEncoding;
 import org.joni.Config;
 import org.joni.Option;
 import org.joni.Regex;
-import org.joni.Region;
 import org.joni.Syntax;
-import org.jcodings.Encoding;
-import org.jcodings.specific.ASCIIEncoding;
 
 public class TestCornerCases extends Test {
+    @Override
     public int option() {
         return Option.DEFAULT;
     }
-
+    @Override
     public Encoding encoding() {
         return ASCIIEncoding.INSTANCE;
     }
-
+    @Override
     public String testEncoding() {
         return "cp1250";
     }
-
+    @Override
     public Syntax syntax() {
-        return Syntax.DEFAULT;
+        return Syntax.TEST;
     }
 
-    public void test() throws InterruptedException {
+    @Override
+    public void test() throws Exception {
         byte[] reg = "l.".getBytes();
         byte[] str = "hello,lo".getBytes();
 
@@ -54,9 +55,5 @@ public class TestCornerCases extends Test {
             Config.log.println("FAIL: /l./ 'hello,lo' - with reverse, 3,0");
             nfail++;
         }
-    }
-
-    public static void main(String[] args) throws Throwable{
-        new TestCornerCases().run();
     }
 }

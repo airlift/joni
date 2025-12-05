@@ -20,42 +20,54 @@
 package org.joni;
 
 import static org.joni.BitStatus.bsAt;
+import static org.joni.Config.USE_CEC;
 
 import java.lang.ref.WeakReference;
 import java.util.Arrays;
 
-import org.joni.constants.StackPopLevel;
-import org.joni.constants.StackType;
+import org.joni.constants.internal.StackPopLevel;
+import org.joni.constants.internal.StackType;
 
 abstract class StackMachine extends Matcher implements StackType {
     protected static final int INVALID_INDEX = -1;
 
     protected StackEntry[]stack;
     protected int stk;  // stkEnd
-
     protected final int[]repeatStk;
     protected final int memStartStk, memEndStk;
+    protected byte[] stateCheckBuff; // CEC, move to int[] ?
+    protected int stateCheckBuffSize;
 
-    // CEC
-    protected byte[] stateCheckBuff; // move to int[] ?
-    int stateCheckBuffSize;
+    protected StackMachine(Regex regex, Region region, byte[]bytes, int p , int end) {
+        super(regex, region, bytes, p, end);
+        stack = regex.requireStack ? fetchStack() : null;
+        final int n;
+        if (Config.USE_SUBEXP_CALL) {
+            n = regex.numRepeat + ((regex.numMem + 1) << 1);
+            memStartStk = regex.numRepeat;
+            memEndStk   = memStartStk + regex.numMem + 1;
+        } else {
+            n = regex.numRepeat + (regex.numMem << 1);
+            memStartStk = regex.numRepeat - 1;
+            memEndStk   = memStartStk + regex.numMem;
+            /* for index start from 1, mem_start_stk[1]..mem_start_stk[num_mem] */
+            /* for index start from 1, mem_end_stk[1]..mem_end_stk[num_mem] */
+        }
+        repeatStk = n > 0 ? new int[n] : null;
+    }
 
-    protected StackMachine(Regex regex, byte[]bytes, int p , int end) {
-        super(regex, bytes, p, end);
-
-        this.stack = regex.stackNeeded ? fetchStack() : null;
-        int n = regex.numRepeat + (regex.numMem << 1);
-        this.repeatStk = n > 0 ? new int[n] : null;
-
-        memStartStk = regex.numRepeat - 1;
-        memEndStk   = memStartStk + regex.numMem;
-        /* for index start from 1, mem_start_stk[1]..mem_start_stk[num_mem] */
-        /* for index start from 1, mem_end_stk[1]..mem_end_stk[num_mem] */
+    protected final void stackInit() {
+        if (stack != null) pushEnsured(ALT, regex.codeLength - 1); /* bottom stack */
+        if (repeatStk != null) {
+            for (int i = (Config.USE_SUBEXP_CALL ? 0 : 1); i <= regex.numMem; i++) {
+                repeatStk[i + memStartStk] = repeatStk[i + memEndStk] = INVALID_INDEX;
+            }
+        }
     }
 
     private static StackEntry[] allocateStack() {
         StackEntry[]stack = new StackEntry[Config.INIT_MATCH_STACK_SIZE];
-        stack[0] = new StackEntry();
+        stack[0] = USE_CEC ? new SCStackEntry() : new StackEntry();
         return stack;
     }
 
@@ -66,40 +78,31 @@ abstract class StackMachine extends Matcher implements StackType {
     }
 
     static final ThreadLocal<WeakReference<StackEntry[]>> stacks
-            = new ThreadLocal<WeakReference<StackEntry[]>>();
+            = new ThreadLocal<>();
 
     private static StackEntry[] fetchStack() {
         WeakReference<StackEntry[]> ref = stacks.get();
         StackEntry[] stack;
         if (ref == null) {
-            stacks.set( new WeakReference<StackEntry[]>(stack = allocateStack()) );
+            stacks.set( new WeakReference<>(stack = allocateStack()) );
         }
         else {
             stack = ref.get();
             if (stack == null) {
-                stacks.set( new WeakReference<StackEntry[]>(stack = allocateStack()) );
+                stacks.set( new WeakReference<>(stack = allocateStack()) );
             }
         }
         return stack;
     }
 
-    protected final void init() {
-        if (stack != null) pushEnsured(ALT, regex.codeLength - 1); /* bottom stack */
-        if (repeatStk != null) {
-            for (int i=1; i<=regex.numMem; i++) {
-                repeatStk[i + memStartStk] = repeatStk[i + memEndStk] = INVALID_INDEX;
-            }
-        }
-    }
-
-    protected final StackEntry ensure1() {
+    private final StackEntry ensure1() {
         if (stk >= stack.length) doubleStack();
         StackEntry e = stack[stk];
-        if (e == null) stack[stk] = e = new StackEntry();
+        if (e == null) stack[stk] = e = USE_CEC ? new SCStackEntry() : new StackEntry();
         return e;
     }
 
-    protected final void pushType(int type) {
+    private final void pushType(int type) {
         ensure1().type = type;
         stk++;
     }
@@ -123,12 +126,13 @@ abstract class StackMachine extends Matcher implements StackType {
     // ELSE_IF_STATE_CHECK_MARK
     private void stateCheckMark() {
         StackEntry e = stack[stk];
-        int x = stateCheckPos(e.getStatePStr(), e.getStateCheck());
+        int x = stateCheckPos(e.getStatePStr(), ((SCStackEntry)e).getStateCheck());
         stateCheckBuff[x / 8] |= (1 << (x % 8));
     }
 
     // STATE_CHECK_BUFF_INIT
     private static final int STATE_CHECK_BUFF_MALLOC_THRESHOLD_SIZE = 16;
+    @Override
     protected final void stateCheckBuffInit(int strLength, int offset, int stateNum) {
         if (stateNum > 0 && strLength >= Config.CHECK_STRING_THRESHOLD_LEN) {
             int size = ((strLength + 1) * stateNum + 7) >>> 3;
@@ -153,36 +157,39 @@ abstract class StackMachine extends Matcher implements StackType {
         }
     }
 
+    @Override
     protected final void stateCheckBuffClear() {
         stateCheckBuff = null;
         stateCheckBuffSize = 0;
     }
 
-    private void push(int type, int pat, int s, int prev) {
+    private void push(int type, int pat, int s, int prev, int pkeep) {
         StackEntry e = ensure1();
         e.type = type;
         e.setStatePCode(pat);
         e.setStatePStr(s);
         e.setStatePStrPrev(prev);
-        if (Config.USE_COMBINATION_EXPLOSION_CHECK) e.setStateCheck(0);
+        if (USE_CEC) ((SCStackEntry)e).setStateCheck(0);
+        e.setPKeep(pkeep);
         stk++;
     }
 
-    protected final void pushEnsured(int type, int pat) {
+    private final void pushEnsured(int type, int pat) {
         StackEntry e = stack[stk];
         e.type = type;
         e.setStatePCode(pat);
-        if (Config.USE_COMBINATION_EXPLOSION_CHECK) e.setStateCheck(0);
+        if (USE_CEC) ((SCStackEntry)e).setStateCheck(0);
         stk++;
     }
 
-    protected final void pushAltWithStateCheck(int pat, int s, int sprev, int snum) {
+    protected final void pushAltWithStateCheck(int pat, int s, int sprev, int snum, int pkeep) {
         StackEntry e = ensure1();
         e.type = ALT;
         e.setStatePCode(pat);
         e.setStatePStr(s);
         e.setStatePStrPrev(sprev);
-        if (Config.USE_COMBINATION_EXPLOSION_CHECK) e.setStateCheck(stateCheckBuff != null ? snum : 0);
+        if (USE_CEC) ((SCStackEntry)e).setStateCheck(stateCheckBuff != null ? snum : 0);
+        e.setPKeep(pkeep);
         stk++;
     }
 
@@ -191,29 +198,29 @@ abstract class StackMachine extends Matcher implements StackType {
             StackEntry e = ensure1();
             e.type = STATE_CHECK_MARK;
             e.setStatePStr(s);
-            e.setStateCheck(snum);
+            ((SCStackEntry)e).setStateCheck(snum);
             stk++;
         }
     }
 
-    protected final void pushAlt(int pat, int s, int prev) {
-        push(ALT, pat, s, prev);
+    protected final void pushAlt(int pat, int s, int prev, int pkeep) {
+        push(ALT, pat, s, prev, pkeep);
     }
 
-    protected final void pushPos(int s, int prev) {
-        push(POS, -1 /*NULL_UCHARP*/, s, prev);
+    protected final void pushPos(int s, int prev, int pkeep) {
+        push(POS, -1 /*NULL_UCHARP*/, s, prev, pkeep);
     }
 
-    protected final void pushPosNot(int pat, int s, int prev) {
-        push(POS_NOT, pat, s, prev);
+    protected final void pushPosNot(int pat, int s, int prev, int pkeep) {
+        push(POS_NOT, pat, s, prev, pkeep);
     }
 
     protected final void pushStopBT() {
         pushType(STOP_BT);
     }
 
-    protected final void pushLookBehindNot(int pat, int s, int sprev) {
-        push(LOOK_BEHIND_NOT, pat, s, sprev);
+    protected final void pushLookBehindNot(int pat, int s, int sprev, int pkeep) {
+        push(LOOK_BEHIND_NOT, pat, s, sprev, pkeep);
     }
 
     protected final void pushRepeat(int id, int pat) {
@@ -307,8 +314,19 @@ abstract class StackMachine extends Matcher implements StackType {
         stk++;
     }
 
-    // stack debug routines here
-    // ...
+    protected final void pushAbsent() {
+        StackEntry e = ensure1();
+        e.type = ABSENT;
+        stk++;
+    }
+
+    protected final void pushAbsentPos(int start, int end) {
+        StackEntry e = ensure1();
+        e.type = ABSENT_POS;
+        e.setAbsentStr(start);
+        e.setAbsentEndStr(end);
+        stk++;
+    }
 
     protected final void popOne() {
         stk--;
@@ -328,10 +346,9 @@ abstract class StackMachine extends Matcher implements StackType {
     private StackEntry popFree() {
         while (true) {
             StackEntry e = stack[--stk];
-
             if ((e.type & MASK_POP_USED) != 0) {
                 return e;
-            } else if (Config.USE_COMBINATION_EXPLOSION_CHECK) {
+            } else if (USE_CEC) {
                 if (e.type == STATE_CHECK_MARK) stateCheckMark();
             }
         }
@@ -340,83 +357,56 @@ abstract class StackMachine extends Matcher implements StackType {
     private StackEntry popMemStart() {
         while (true) {
             StackEntry e = stack[--stk];
-
             if ((e.type & MASK_POP_USED) != 0) {
                 return e;
             } else if (e.type == MEM_START) {
                 repeatStk[memStartStk + e.getMemNum()] = e.getMemStart();
                 repeatStk[memEndStk + e.getMemNum()] = e.getMemEnd();
-            } else if (Config.USE_COMBINATION_EXPLOSION_CHECK) {
+            } else if (USE_CEC) {
                 if (e.type == STATE_CHECK_MARK) stateCheckMark();
             }
+        }
+    }
+
+    private void popRewrite(StackEntry e) {
+        if (e.type == MEM_START) {
+            repeatStk[memStartStk + e.getMemNum()] = e.getMemStart();
+            repeatStk[memEndStk + e.getMemNum()] = e.getMemEnd();
+        } else if (e.type == REPEAT_INC) {
+            stack[e.getSi()].decreaseRepeatCount();
+        } else if (e.type == MEM_END) {
+            repeatStk[memStartStk + e.getMemNum()] = e.getMemStart();
+            repeatStk[memEndStk + e.getMemNum()] = e.getMemEnd();
+        } else if (USE_CEC) {
+            if (e.type == STATE_CHECK_MARK) stateCheckMark();
         }
     }
 
     private StackEntry popDefault() {
         while (true) {
             StackEntry e = stack[--stk];
-
-            if ((e.type & MASK_POP_USED) != 0) {
-                return e;
-            } else if (e.type == MEM_START) {
-                repeatStk[memStartStk + e.getMemNum()] = e.getMemStart();
-                repeatStk[memEndStk + e.getMemNum()] = e.getMemEnd();
-            } else if (e.type == REPEAT_INC) {
-                //int si = stack[stk + IREPEAT_INC_SI];
-                //stack[si + IREPEAT_COUNT]--;
-                stack[e.getSi()].decreaseRepeatCount();
-            } else if (e.type == MEM_END) {
-                repeatStk[memStartStk + e.getMemNum()] = e.getMemStart();
-                repeatStk[memEndStk + e.getMemNum()] = e.getMemEnd();
-            } else if (Config.USE_COMBINATION_EXPLOSION_CHECK) {
-                if (e.type == STATE_CHECK_MARK) stateCheckMark();
-            }
+            if ((e.type & MASK_POP_USED) != 0) return e; else popRewrite(e);
         }
     }
 
     protected final void popTilPosNot() {
         while (true) {
-            stk--;
-            StackEntry e = stack[stk];
-
-            if (e.type == POS_NOT) {
-                break;
-            } else if (e.type == MEM_START) {
-                repeatStk[memStartStk + e.getMemNum()] = e.getMemStart();
-                repeatStk[memEndStk + e.getMemNum()] = e.getMemStart();
-            } else if (e.type == REPEAT_INC) {
-                //int si = stack[stk + IREPEAT_INC_SI];
-                //stack[si + IREPEAT_COUNT]--;
-                stack[e.getSi()].decreaseRepeatCount();
-            } else if (e.type == MEM_END){
-                repeatStk[memStartStk + e.getMemNum()] = e.getMemStart();
-                repeatStk[memEndStk + e.getMemNum()] = e.getMemStart();
-            } else if (Config.USE_COMBINATION_EXPLOSION_CHECK) {
-                if (e.type == STATE_CHECK_MARK) stateCheckMark();
-            }
+            StackEntry e = stack[--stk];
+            if (e.type == POS_NOT) break; else popRewrite(e);
         }
     }
 
     protected final void popTilLookBehindNot() {
         while (true) {
-            stk--;
-            StackEntry e = stack[stk];
+            StackEntry e = stack[--stk];
+            if (e.type == LOOK_BEHIND_NOT) break; else popRewrite(e);
+        }
+    }
 
-            if (e.type == LOOK_BEHIND_NOT) {
-                break;
-            } else if (e.type == MEM_START) {
-                repeatStk[memStartStk + e.getMemNum()] = e.getMemStart();
-                repeatStk[memEndStk + e.getMemNum()] = e.getMemEnd();
-            } else if (e.type == REPEAT_INC) {
-                //int si = stack[stk + IREPEAT_INC_SI];
-                //stack[si + IREPEAT_COUNT]--;
-                stack[e.getSi()].decreaseRepeatCount();
-            } else if (e.type == MEM_END) {
-                repeatStk[memStartStk + e.getMemNum()] = e.getMemStart();
-                repeatStk[memEndStk + e.getMemNum()] = e.getMemEnd();
-            } else if (Config.USE_COMBINATION_EXPLOSION_CHECK) {
-                if (e.type == STATE_CHECK_MARK) stateCheckMark();
-            }
+    protected final void popTilAbsent() {
+        while (true) {
+            StackEntry e = stack[--stk];
+            if (e.type == ABSENT) break; else popRewrite(e);
         }
     }
 
@@ -561,7 +551,7 @@ abstract class StackMachine extends Matcher implements StackType {
                                         isNull = 0;
                                         break;
                                     } else if (endp != s) {
-                                        isNull = -1;; /* empty, but position changed */
+                                        isNull = -1; /* empty, but position changed */
                                     }
                                 }
                                 k++;

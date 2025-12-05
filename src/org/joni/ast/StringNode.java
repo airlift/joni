@@ -21,10 +21,9 @@ package org.joni.ast;
 
 import org.jcodings.Encoding;
 import org.joni.Config;
-import org.joni.constants.StringType;
+import org.joni.constants.internal.StringType;
 
 public final class StringNode extends Node implements StringType {
-
     private static final int NODE_STR_MARGIN = 16;
     private static final int NODE_STR_BUF_SIZE = 24;
     public static final StringNode EMPTY = new StringNode(null, Integer.MAX_VALUE, Integer.MAX_VALUE);
@@ -32,29 +31,35 @@ public final class StringNode extends Node implements StringType {
     public byte[]bytes;
     public int p;
     public int end;
-
     public int flag;
 
+    public StringNode(int size) {
+        super(STR);
+        this.bytes = new byte[size];
+    }
+
     public StringNode() {
-        this.bytes = new byte[NODE_STR_BUF_SIZE];
+        this(NODE_STR_BUF_SIZE);
+    }
+
+    public static StringNode fromCodePoint(int code, Encoding enc) {
+        StringNode str = new StringNode(Config.ENC_CODE_TO_MBC_MAXLEN);
+        str.end = enc.codeToMbc(code, str.bytes, str.p);
+        return str;
     }
 
     public StringNode(byte[]bytes, int p, int end) {
+        super(STR);
         this.bytes = bytes;
         this.p = p;
         this.end = end;
         setShared();
     }
 
-    public StringNode(byte c) {
-        this();
-        bytes[end++] = c;
-    }
-
     /* Ensure there is ahead bytes available in node's buffer
      * (assumes that the node is not shared)
      */
-    public void ensure(int ahead) {
+    private void ensure(int ahead) {
         int len = (end - p) + ahead;
         if (len >= bytes.length) {
             byte[]tmp = new byte[len + NODE_STR_MARGIN];
@@ -80,28 +85,8 @@ public final class StringNode extends Node implements StringType {
     }
 
     @Override
-    public int getType() {
-        return STR;
-    }
-
-    @Override
     public String getName() {
         return "String";
-    }
-
-    @Override
-    public String toString(int level) {
-        StringBuilder value = new StringBuilder();
-        value.append("\n  bytes: '");
-        for (int i=p; i<end; i++) {
-            if ((bytes[i] & 0xff) >= 0x20 && (bytes[i] & 0xff) < 0x7f) {
-                value.append((char)bytes[i]);
-            } else {
-                value.append(String.format("[0x%02x]", bytes[i]));
-            }
-        }
-        value.append("'");
-        return value.toString();
     }
 
     public int length() {
@@ -114,10 +99,9 @@ public final class StringNode extends Node implements StringType {
 
     public StringNode splitLastChar(Encoding enc) {
         StringNode n = null;
-
         if (end > p) {
             int prev = enc.prevCharHead(bytes, p, end, end);
-            if (prev != -1 && prev > p) { /* can be splitted. */
+            if (prev != -1 && prev > p) { /* can be split */
                 n = new StringNode(bytes, prev, end);
                 if (isRaw()) n.setRaw();
                 end = prev;
@@ -140,27 +124,21 @@ public final class StringNode extends Node implements StringType {
         setShared();
     }
 
-    public void cat(byte[]cat, int catP, int catEnd) {
+    public void catBytes(byte[]cat, int catP, int catEnd) {
         int len = catEnd - catP;
         modifyEnsure(len);
         System.arraycopy(cat, catP, bytes, end, len);
         end += len;
     }
 
-    public void cat(byte c) {
+    public void catByte(byte c) {
         modifyEnsure(1);
         bytes[end++] = c;
     }
 
     public void catCode(int code, Encoding enc) {
-        ensure(Config.ENC_CODE_TO_MBC_MAXLEN);
+        modifyEnsure(Config.ENC_CODE_TO_MBC_MAXLEN);
         end += enc.codeToMbc(code, bytes, end);
-    }
-
-    public void clear() {
-        if (bytes.length > NODE_STR_BUF_SIZE) bytes = new byte[NODE_STR_BUF_SIZE];
-        flag = 0;
-        p = end = 0;
     }
 
     public void setRaw() {
@@ -209,5 +187,30 @@ public final class StringNode extends Node implements StringType {
 
     public boolean isShared() {
         return (flag & NSTR_SHARED) != 0;
+    }
+
+    public String flagsToString() {
+        StringBuilder flags = new StringBuilder();
+        if (isRaw()) flags.append("RAW ");
+        if (isAmbig()) flags.append("AMBIG ");
+        if (isDontGetOptInfo()) flags.append("DONT_GET_OPT_INFO ");
+        if (isShared()) flags.append("SHARED ");
+        return flags.toString();
+    }
+
+    @Override
+    public String toString(int level) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("\n  flags: " + flagsToString());
+        sb.append("\n  bytes: '");
+        for (int i=p; i<end; i++) {
+            if ((bytes[i] & 0xff) >= 0x20 && (bytes[i] & 0xff) < 0x7f) {
+                sb.append((char)bytes[i]);
+            } else {
+                sb.append(String.format("[0x%02x]", bytes[i]));
+            }
+        }
+        sb.append("'");
+        return sb.toString();
     }
 }

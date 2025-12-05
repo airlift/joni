@@ -23,16 +23,8 @@ final class MinMaxLen {
     int min; /* min byte length */
     int max; /* max byte length */
 
-    MinMaxLen() {
-    }
-
-    MinMaxLen(int min, int max) {
-        this.min = min;
-        this.max = max;
-    }
-
     /* 1000 / (min-max-dist + 1) */
-    private static final short distValues[] = {
+    private static final short[] distValues = {
         1000,  500,  333,  250,  200,  167,  143,  125,  111,  100,
           91,   83,   77,   71,   67,   63,   59,   56,   53,   50,
           48,   45,   43,   42,   40,   38,   37,   36,   34,   33,
@@ -62,9 +54,7 @@ final class MinMaxLen {
         if (v2 > v1) return 1;
         if (v2 < v1) return -1;
 
-        if (other.min < min) return 1;
-        if (other.min > min) return -1;
-        return 0;
+        return Integer.compare(min, other.min);
     }
 
     boolean equal(MinMaxLen other) {

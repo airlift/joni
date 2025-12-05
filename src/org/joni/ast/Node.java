@@ -19,52 +19,37 @@
  */
 package org.joni.ast;
 
-import java.util.Set;
-
-import org.joni.Config;
-import org.joni.WarnCallback;
-import org.joni.constants.NodeType;
+import org.joni.constants.internal.NodeType;
 
 public abstract class Node implements NodeType {
     public Node parent;
+    protected int type;
 
-    public abstract int getType();
+    Node(int type) {
+        this.type = type;
+    }
+
+    public final int getType() {
+        return type;
+    }
 
     public final int getType2Bit() {
         return 1 << getType();
     }
 
-    protected void setChild(Node tgt){}         // default definition
-    protected Node getChild(){return null;};    // default definition
-
-    public void swap(Node with) {
-        Node tmp;
-
-        //if (getChild() != null) getChild().parent = with;
-        //if (with.getChild() != null) with.getChild().parent = this;
-
-        //tmp = getChild();
-        //setChild(with.getChild());
-        //with.setChild(tmp);
-
-        if (parent != null) parent.setChild(with);
-
-        if (with.parent != null) with.parent.setChild(this);
-
-        tmp = parent;
-        parent = with.parent;
-        with.parent = tmp;
+    protected void setChild(Node tgt){
+        // default definition
     }
 
-    // overridden by ConsAltNode and CallNode
-    public void verifyTree(Set<Node> set, WarnCallback warnings) {
-        if (!set.contains(this) && getChild() != null) {
-            set.add(this);
-            if (getChild().parent != this) {
-                warnings.warn("broken link to child: " + this.getAddressName() + " -> " + getChild().getAddressName());
-            }
-            getChild().verifyTree(set, warnings);
-        }
+    protected Node getChild(){
+        // default definition
+        return null;
+    }
+
+    public void replaceWith(Node with) {
+        with.parent = parent;
+        parent.setChild(with);
+        parent = null;
     }
 
     public abstract String getName();
@@ -74,6 +59,7 @@ public abstract class Node implements NodeType {
         return getName() + ":0x" + Integer.toHexString(System.identityHashCode(this));
     }
 
+    @Override
     public final String toString() {
         StringBuilder s = new StringBuilder();
         s.append("<" + getAddressName() + " (" + (parent == null ? "NULL" : parent.getAddressName())  + ")>");
@@ -89,47 +75,46 @@ public abstract class Node implements NodeType {
         return value.toString().replace("\n",  "\n" + pad);
     }
 
-    public final boolean isInvalidQuantifier() {
-        if (!Config.VANILLA) return false;
-
-        ConsAltNode node;
-
-        switch(getType()) {
-
-        case ANCHOR:
-            return true;
-
-        case ENCLOSE:
-            /* allow enclosed elements */
-            /* return is_invalid_quantifier_target(NENCLOSE(node)->target); */
-            break;
-
-        case LIST:
-            node = (ConsAltNode)this;
-            do {
-                if (!node.car.isInvalidQuantifier()) return false;
-            } while ((node = node.cdr) != null);
-            return false;
-
-        case ALT:
-            node = (ConsAltNode)this;
-            do {
-                if (node.car.isInvalidQuantifier()) return true;
-            } while ((node = node.cdr) != null);
-            break;
-
-        default:
-            break;
-        }
-
-        return false;
-    }
-
-    public final boolean isAllowedInLookBehind() {
-        return (getType2Bit() & ALLOWED_IN_LB) != 0;
-    }
-
     public final boolean isSimple() {
         return (getType2Bit() & SIMPLE) != 0;
+    }
+
+    public static TopNode newTop(Node root) {
+        return new TopNode(root);
+    }
+
+    public static final class TopNode extends Node {
+        private Node root;
+
+        TopNode(Node root) {
+            super(-1);
+            root.parent = this;
+            setChild(root);
+        }
+
+        public Node getRoot() {
+            return root;
+        }
+
+        @Override
+        public void setChild(Node node) {
+            node.parent = this;
+            root = node;
+        }
+
+        @Override
+        public Node getChild() {
+            return root;
+        }
+
+        @Override
+        public String getName() {
+            return "ROOT";
+        }
+
+        @Override
+        public String toString(int level) {
+            return "\n" + pad(root, level + 1);
+        }
     }
 }

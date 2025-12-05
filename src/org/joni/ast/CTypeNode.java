@@ -20,17 +20,15 @@
 package org.joni.ast;
 
 public final class CTypeNode extends Node {
-    public int ctype;
-    public boolean not;
+    public final int ctype;
+    public final boolean not;
+    public final boolean asciiRange;
 
-    public CTypeNode(int type, boolean not) {
+    public CTypeNode(int type, boolean not, boolean asciiRange) {
+        super(CTYPE);
         this.ctype= type;
         this.not = not;
-    }
-
-    @Override
-    public int getType() {
-        return CTYPE;
+        this.asciiRange = asciiRange;
     }
 
     @Override
@@ -42,8 +40,8 @@ public final class CTypeNode extends Node {
     public String toString(int level) {
         StringBuilder value = new StringBuilder();
         value.append("\n  ctype: " + ctype);
-        value.append("\n  not: " + not);
-
+        value.append(", not: " + not);
+        value.append(", ascii: " + asciiRange);
         return value.toString();
     }
 

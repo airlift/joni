@@ -19,7 +19,7 @@
  */
 package org.joni;
 
-import org.joni.constants.TokenType;
+import org.joni.constants.internal.TokenType;
 
 final class Token {
     TokenType type;
@@ -154,6 +154,13 @@ final class Token {
     }
     void setCallGNum(int gnum) {
         INT3 = gnum;
+    }
+
+    boolean getCallRel() {
+        return INT4 != 0;
+    }
+    void setCallRel(boolean rel) {
+        INT4 = rel ? 1 : 0;
     }
 
     // prop union member

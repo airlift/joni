@@ -19,7 +19,7 @@
  */
 package org.joni;
 
-import org.joni.constants.AnchorType;
+import org.joni.constants.internal.AnchorType;
 
 final class OptAnchorInfo implements AnchorType {
     int leftAnchor;
@@ -39,7 +39,11 @@ final class OptAnchorInfo implements AnchorType {
         if (leftLength == 0) leftAnchor |= right.leftAnchor;
 
         rightAnchor = right.rightAnchor;
-        if (rightLength == 0) rightAnchor |= left.rightAnchor;
+        if (rightLength == 0) {
+            rightAnchor |= left.rightAnchor;
+        } else {
+            rightAnchor |= left.rightAnchor & AnchorType.PREC_READ_NOT;
+        }
     }
 
     boolean isSet(int anchor) {
@@ -75,7 +79,7 @@ final class OptAnchorInfo implements AnchorType {
     }
 
     static String anchorToString(int anchor) {
-        StringBuffer s = new StringBuffer("[");
+        StringBuilder s = new StringBuilder("[");
 
         if ((anchor & AnchorType.BEGIN_BUF) !=0 ) s.append("begin-buf ");
         if ((anchor & AnchorType.BEGIN_LINE) !=0 ) s.append("begin-line ");

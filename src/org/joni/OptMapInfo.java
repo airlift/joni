@@ -23,12 +23,10 @@ import org.jcodings.CaseFoldCodeItem;
 import org.jcodings.Encoding;
 
 final class OptMapInfo {
-
     final MinMaxLen mmd = new MinMaxLen();          /* info position */
     final OptAnchorInfo anchor = new OptAnchorInfo();
-
     int value;                                      /* weighted value */
-    final byte map[] = new byte[Config.CHAR_TABLE_SIZE];
+    final byte[] map = new byte[Config.CHAR_TABLE_SIZE];
 
     void clear() {
         mmd.clear();
@@ -41,7 +39,6 @@ final class OptMapInfo {
         mmd.copy(other.mmd);
         anchor.copy(other.anchor);
         value = other.value;
-        //for(int i=0; i<map.length; i++) map[i] = other.map[i];
         System.arraycopy(other.map, 0, map, 0, other.map.length);
     }
 
@@ -102,7 +99,7 @@ final class OptMapInfo {
         anchor.altMerge(other.anchor);
     }
 
-    static final short ByteValTable[] = {
+    static final short[] ByteValTable = {
         5,  1,  1,  1,  1,  1,  1,  1,  1, 10, 10,  1,  1, 10,  1,  1,
         1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
        12,  4,  7,  4,  4,  4,  4,  4,  4,  5,  5,  5,  5,  5,  5,  5,

@@ -19,21 +19,19 @@
  */
 package org.joni.ast;
 
-import java.util.Set;
-
 import org.joni.UnsetAddrList;
-import org.joni.WarnCallback;
 
 public final class CallNode extends StateNode {
-    public byte[]name;
-    public int nameP;
-    public int nameEnd;
+    public final byte[]name;
+    public final int nameP;
+    public final int nameEnd;
 
     public int groupNum;
-    public Node target;             // is it an EncloseNode always ?
+    public EncloseNode target;
     public UnsetAddrList unsetAddrList;
 
     public CallNode(byte[]name, int nameP, int nameEnd, int gnum) {
+        super(CALL);
         this.name = name;
         this.nameP = nameP;
         this.nameEnd = nameEnd;
@@ -41,13 +39,8 @@ public final class CallNode extends StateNode {
     }
 
     @Override
-    public int getType() {
-        return CALL;
-    }
-
-    @Override
     protected void setChild(Node newChild) {
-        target = newChild;
+        target = (EncloseNode)newChild;
     }
 
     @Override
@@ -55,7 +48,7 @@ public final class CallNode extends StateNode {
         return target;
     }
 
-    public void setTarget(Node tgt) {
+    public void setTarget(EncloseNode tgt) {
         target = tgt;
         tgt.parent = this;
     }
@@ -66,20 +59,12 @@ public final class CallNode extends StateNode {
     }
 
     @Override
-    public void verifyTree(Set<Node> set, WarnCallback warnings) {
-        if (target == null || target.parent == this)
-            warnings.warn(this.getAddressName() + " doesn't point to a target or the target has been stolen");
-        // do not recurse here
-    }
-
-    @Override
     public String toString(int level) {
         StringBuilder value = new StringBuilder(super.toString(level));
         value.append("\n  name: " + new String(name, nameP, nameEnd - nameP));
-        value.append("\n  groupNum: " + groupNum);
-        value.append("\n  target: " + pad(target.getAddressName(), level + 1));
+        value.append(", groupNum: " + groupNum);
         value.append("\n  unsetAddrList: " + pad(unsetAddrList, level + 1));
-
+        value.append("\n  target: " + pad(target.getAddressName(), level + 1));
         return value.toString();
     }
 

@@ -28,7 +28,7 @@ public final class NameEntry {
 
     int backNum;
     int backRef1;
-    int backRefs[];
+    int[] backRefs;
 
     public NameEntry(byte[]bytes, int p, int end) {
         name = bytes;
@@ -79,6 +79,7 @@ public final class NameEntry {
         }
     }
 
+    @Override
     public String toString() {
         StringBuilder buff = new StringBuilder(new String(name, nameP, nameEnd - nameP) + " ");
         if (backNum == 0) {

@@ -17,58 +17,56 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-package org.joni.test;
+package org.joni;
 
-import junit.framework.TestCase;
+import java.util.Arrays;
 
-public class TestJoni extends TestCase {
+public final class MultiRegion extends Region {
+    private final int[] begEnd;
 
-    private Test testa;
-    private Test testc;
-    private Test testu;
-    private Test testnsu8;
-    private Test testLookBehind;
-    private Test testu8;
-    private Test testInterrupt;
-
-    protected void setUp() {
-        testa = new TestA();
-        testc = new TestC();
-        testu = new TestU();
-        testnsu8 = new TestNSU8();
-        testu8 = new TestU8();
-        testLookBehind = new TestLookBehind();
-        testInterrupt = new TestInterrupt();
+    public MultiRegion(int num) {
+        this.begEnd = new int[num * 2];
     }
 
-    protected void tearDown() {
+    public MultiRegion(int begin, int end) {
+        this.begEnd = new int[]{begin, end};
     }
 
-    private void testJoniTest(Test test) {
-        test.run();
-        assertEquals(test.nerror, 0);
-        assertEquals(test.nfail, 0);
+    @Override
+    public final int getNumRegs() {
+        return begEnd.length / 2;
     }
 
-    public void testAscii() {
-        testJoniTest(testa);
+    @Override
+    public MultiRegion clone() {
+        MultiRegion region = new MultiRegion(getNumRegs());
+        System.arraycopy(begEnd, 0, region.begEnd, 0, begEnd.length);
+        if (getCaptureTree() != null) region.setCaptureTree(getCaptureTree().cloneTree());
+        return region;
     }
 
-    public void testEUCJP() {
-        testJoniTest(testc);
+    @Override
+    public int getBeg(int index) {
+        return begEnd[index * 2];
     }
 
-    public void testUnicode() {
-        testJoniTest(testu);
-        testJoniTest(testnsu8);
-        testJoniTest(testu8);
+    @Override
+    public int setBeg(int index, int value) {
+        return begEnd[index * 2] = value;
     }
 
-    public void testLookBehind() {
-    	testJoniTest(testLookBehind);
+    @Override
+    public int getEnd(int index) {
+        return begEnd[index * 2 + 1];
     }
-    
-    public void testInterrupt() {
-        testJoniTest(testInterrupt);
+
+    @Override
+    public int setEnd(int index, int value) {
+        return begEnd[index * 2 + 1] = value;
+    }
+
+    @Override
+    void clear() {
+        Arrays.fill(begEnd, REGION_NOTPOS);
     }
 }

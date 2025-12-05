@@ -17,14 +17,11 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-package org.joni.constants;
+package org.joni.constants.internal;
 
-public interface EncloseType {
-    final int MEMORY                = 1<<0;
-    final int OPTION                = 1<<1;
-    final int STOP_BACKTRACK        = 1<<2;
-    final int CONDITION             = 1<<3;
-
-    final int ALLOWED_IN_LB         = MEMORY;
-    final int ALLOWED_IN_LB_NOT     = 0;
+public interface StringType {
+    int NSTR_RAW               = 1<<0;
+    int NSTR_AMBIG             = 1<<1;
+    int NSTR_DONT_GET_OPT_INFO = 1<<2;
+    int NSTR_SHARED            = 1<<3;
 }

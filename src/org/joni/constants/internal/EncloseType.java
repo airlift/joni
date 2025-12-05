@@ -17,11 +17,15 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-package org.joni.constants;
+package org.joni.constants.internal;
 
-public enum CCSTATE {
-    VALUE,
-    RANGE,
-    COMPLETE,
-    START
+public interface EncloseType {
+    int MEMORY                = 1<<0;
+    int OPTION                = 1<<1;
+    int STOP_BACKTRACK        = 1<<2;
+    int CONDITION             = 1<<3;
+    int ABSENT                = 1<<4;
+
+    int ALLOWED_IN_LB         = MEMORY | OPTION;
+    int ALLOWED_IN_LB_NOT     = OPTION;
 }

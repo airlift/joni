@@ -19,30 +19,36 @@
  */
 package org.joni.test;
 
-import org.joni.Option;
-import org.joni.Syntax;
 import org.jcodings.Encoding;
 import org.jcodings.specific.ASCIIEncoding;
+import org.joni.Option;
+import org.joni.Syntax;
+import org.joni.WarnCallback;
+import org.joni.exception.ErrorMessages;
 
 public class TestA extends Test {
-
+	@Override
     public int option() {
         return Option.DEFAULT;
     }
 
+    @Override
     public Encoding encoding() {
         return ASCIIEncoding.INSTANCE;
     }
 
+    @Override
     public String testEncoding() {
         return "iso-8859-2";
     }
 
+    @Override
     public Syntax syntax() {
-        return Syntax.DEFAULT;
+        return Syntax.TEST;
     }
 
-    public void test() throws InterruptedException {
+    @Override
+    public void test() throws Exception {
         x2s("", "", 0, 0);
         x2s("^", "", 0, 0);
         x2s("$", "", 0, 0);
@@ -160,6 +166,7 @@ public class TestA extends Test {
         x2s("xyz\\Z", "xyz", 0, 3);
         x2s("xyz\\z", "xyz", 0, 3);
         x2s("a\\Z", "a", 0, 1);
+        x2s("0\\gA", 1, 4, "doesntMatter", 0, 0, true, WarnCallback.DEFAULT);
         x2s("\\Gaz", "az", 0, 2);
         ns("\\Gz", "bza");
         ns("az\\G", "az");
@@ -522,9 +529,29 @@ public class TestA extends Test {
         x2s("((?<x>x)|(?<y>y))(?(<x>)y|x)", "yx", 0, 2);
         ns("((?<x>x)|(?<y>y))(?(<x>)y|x)", "xx");
         ns("((?<x>x)|(?<y>y))(?(<x>)y|x)", "yy");
-    }
+        xerrs("(a)?(?<n>b)?(?(1)a)(?(<n>)b)", ErrorMessages.NUMBERED_BACKREF_OR_CALL_NOT_ALLOWED);
+        xerrs("()(?(2))", ErrorMessages.INVALID_BACKREF);
+        xerrs("(?(700000))", ErrorMessages.INVALID_BACKREF);
 
-    public static void main(String[] args) throws Throwable{
-        new TestA().run();
+        x2s("\\R", "\n", 0, 1);
+        x2s("\\R", "\r", 0, 1);
+        x2s("\\R{3}", "\r\r\n\n", 0, 4);
+
+        x2s("\\X{5}", "ăăab\n", 0, 5);
+        x2s("\\X{5}", "あいab\n", 0, 5);
+        x2s("(?<=a).*b", "aab", 1, 3);
+
+        x2s("([.])", ".", 0, 1);
+        x2s("([a])", "a", 0, 1);
+        x2s("([\\w])", "a", 0, 1);
+
+        // gpos
+        ns("\\Gabc", "123abcdef", 2, Option.DEFAULT);
+        x2s("\\Gabc", "123abcdef", 3, 0, 3, 6);
+        x2s("\\Gabc", "123abcdef", 3, 3, 3, 6);
+        ns("\\Gabc", "123abcdef", 0, 3);
+
+        x2s("(?!\\G)", "abcd", 2, 3, 3, 3);
+        x2s("(?!\\G)", "abcd", 3, 3, 4, 4);
     }
 }

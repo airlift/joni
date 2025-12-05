@@ -17,10 +17,31 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
  * SOFTWARE.
  */
-package org.joni.constants;
+package org.joni.test;
 
-public enum CCVALTYPE {
-    SB,
-    CODE_POINT,
-    CLASS
+import org.joni.Option;
+import org.joni.Syntax;
+import org.jcodings.Encoding;
+import org.jcodings.specific.ASCIIEncoding;
+
+public class TestPerl extends Test {
+	@Override
+    public int option() {
+        return Option.DEFAULT;
+    }
+	@Override
+    public Encoding encoding() {
+        return ASCIIEncoding.INSTANCE;
+    }
+	@Override
+    public String testEncoding() {
+        return "iso-8859-2";
+    }
+	@Override
+    public Syntax syntax() {
+        return Syntax.PerlNG;
+    }
+	@Override
+    public void test() throws Exception {
+    }
 }
