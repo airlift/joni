@@ -994,7 +994,7 @@ class Lexer extends ScannerSupport {
                 }
             }
             token.setPropSingleChar(false);
-        } else if (syntax.op2EscPCharCharProperty()) {
+        } else if (syntax.op3EscPCharCharProperty()) {
             token.type = TokenType.CHAR_PROPERTY;
             token.setPropNot(c == 'P');
             token.setPropSingleChar(true);
@@ -1318,10 +1318,16 @@ class Lexer extends ScannerSupport {
 
         if (token.getPropSingleChar()) {
             fetch();
-            if (c == '}') {
-                return enc.propertyNameToCType(bytes, _p, last);
-            } else if (c == '(' || c == ')' || c == '{' || c == '|') {
-                throw new CharacterPropertyException(EncodingError.ERR_INVALID_CHAR_PROPERTY_NAME, bytes, _p, last);
+            return enc.propertyNameToCType(bytes, _p, p);
+        } else {
+            while (left()) {
+                int last = p;
+                fetch();
+                if (c == '}') {
+                    return enc.propertyNameToCType(bytes, _p, last);
+                } else if (c == '(' || c == ')' || c == '{' || c == '|') {
+                    throw new CharacterPropertyException(EncodingError.ERR_INVALID_CHAR_PROPERTY_NAME, bytes, _p, last);
+                }
             }
         }
         newValueException(PROPERTY_NAME_NEVER_TERMINATED, _p, stop);

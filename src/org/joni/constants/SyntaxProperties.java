@@ -89,6 +89,7 @@ public interface SyntaxProperties {
 
     int OP3_OPTION_JAVA                = (1<<0); /* (?idmsux), (?-idmsux) */
     int OP3_OPTION_ECMASCRIPT          = (1<<1); /* EcmaScript quirks */
+    int OP3_ESC_P_CHAR_CHAR_PROPERTY   = (1<<2); /* \pX, \PX - single char Unicode property */
 
     /* syntax (behavior); */
     int CONTEXT_INDEP_ANCHORS           = (1<<31); /* not implemented */

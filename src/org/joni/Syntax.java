@@ -341,6 +341,9 @@ public final class Syntax implements SyntaxProperties {
         return isOp3(OP3_OPTION_ECMASCRIPT);
     }
 
+    public boolean op3EscPCharCharProperty() {
+        return isOp3(OP3_ESC_P_CHAR_CHAR_PROPERTY);
+    }
 
     /**
      * BEHAVIOR
@@ -634,10 +637,9 @@ public final class Syntax implements SyntaxProperties {
         OP2_PLUS_POSSESSIVE_INTERVAL | OP2_CCLASS_SET_OP |
         OP2_QMARK_LT_NAMED_GROUP | OP2_ESC_K_NAMED_BACKREF |
         OP2_ESC_V_VTAB | OP2_ESC_U_HEX4 |
-        OP2_ESC_P_BRACE_CHAR_PROPERTY |
-        OP2_ESC_P_CHAR_CHAR_PROPERTY),
+        OP2_ESC_P_BRACE_CHAR_PROPERTY),
 
-        0,
+        OP3_ESC_P_CHAR_CHAR_PROPERTY,  /* \pL, \PL - single char Unicode property */
 
         ( GNU_REGEX_BV | DIFFERENT_LEN_ALT_LOOK_BEHIND ),
 
