@@ -536,6 +536,7 @@ class Lexer extends ScannerSupport {
             inc();
             token.type = TokenType.CHAR_PROPERTY;
             token.setPropNot(c == 'P');
+            token.setPropSingleChar(false);
 
             if (left() && syntax.op2EscPBraceCircumflexNot()) {
                 c2 = fetchTo();

@@ -51,15 +51,20 @@
 
   <dependencies>
     <dependency>
-       <groupId>org.jruby.jcodings</groupId>
-       <artifactId>jcodings</artifactId>
-       <version>1.0.63</version>
+       <groupId>io.airlift</groupId>
+       <artifactId>jcodings-internal</artifactId>
+       <version>1.0.63.1-SNAPSHOT</version>
     </dependency>
     <dependency>
       <groupId>junit</groupId>
       <artifactId>junit</artifactId>
       <version>4.13.2</version>
       <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.ow2.asm</groupId>
+      <artifactId>asm</artifactId>
+      <version>9.7.1</version>
     </dependency>
   </dependencies>
 
@@ -112,6 +117,35 @@
             </manifestEntries>
           </archive>
         </configuration>
+      </plugin>
+      <plugin>
+        <artifactId>maven-shade-plugin</artifactId>
+        <version>3.6.0</version>
+        <configuration>
+          <dependencyReducedPomLocation>${project.build.directory}/pom.xml</dependencyReducedPomLocation>
+          <relocations>
+            <relocation>
+              <pattern>org.joni</pattern>
+              <shadedPattern>io.airlift.joni</shadedPattern>
+            </relocation>
+            <relocation>
+              <pattern>org.jcodings</pattern>
+              <shadedPattern>io.airlift.jcodings</shadedPattern>
+            </relocation>
+            <relocation>
+              <pattern>org.objectweb.asm</pattern>
+              <shadedPattern>io.airlift.joni.\$internal.asm</shadedPattern>
+            </relocation>
+          </relocations>
+        </configuration>
+        <executions>
+          <execution>
+            <phase>package</phase>
+            <goals>
+              <goal>shade</goal>
+            </goals>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
     <pluginManagement>
@@ -227,19 +261,8 @@
           <plugin>
             <artifactId>maven-javadoc-plugin</artifactId>
             <version>3.8.0</version>
-            <executions>
-              <execution>
-                <id>attach-javadocs</id>
-                <goals>
-                  <goal>jar</goal>
-                </goals>
-              </execution>
-            </executions>
             <configuration>
-              <additionalJOption>-Xdoclint:none</additionalJOption>
-              <additionalOptions>-html5</additionalOptions>
-              <quiet>true</quiet>
-              <detectJavaApiLink>false</detectJavaApiLink>
+              <skip>true</skip>
             </configuration>
           </plugin>
         </plugins>

@@ -53,9 +53,17 @@ public class TestJava extends Test {
         ns("\\PL", "A");
         ns("\\pL", "0");
         x2s("\\PL", "0", 0, 1);
+
+        // test \p{L} inside character class
+        x2s("[\\p{L}]", "A", 0, 1);
+        ns("[\\p{L}]", "0");
+
+        // test single-char \pL followed by brace-style \p{L} in character class
+        // (regression test for propSingleChar flag not being reset)
+        x2s("\\pL[\\p{L}]", "AB", 0, 2);
     }
 
     public static void main(String[] args) throws Throwable {
-        new TestJava().run();
+        new TestJava().testRegexp();
     }
 }
