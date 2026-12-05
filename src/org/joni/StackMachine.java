@@ -63,6 +63,8 @@ abstract class StackMachine extends Matcher implements StackType {
         StackEntry[] newStack = new StackEntry[stack.length << 1];
         System.arraycopy(stack, 0, newStack, 0, stack.length);
         stack = newStack;
+        // keep the grown stack (and the entries it holds) for this thread's next matcher
+        stacks.set(new WeakReference<StackEntry[]>(newStack));
     }
 
     static final ThreadLocal<WeakReference<StackEntry[]>> stacks
